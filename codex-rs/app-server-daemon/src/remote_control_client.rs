@@ -9,13 +9,14 @@ use codex_app_server_protocol::JSONRPCNotification;
 use codex_app_server_protocol::JSONRPCRequest;
 use codex_app_server_protocol::RemoteControlConnectionStatus;
 use codex_app_server_protocol::RemoteControlDisableParams;
-use codex_app_server_protocol::RemoteControlDisableResponse;
 use codex_app_server_protocol::RemoteControlEnableParams;
 use codex_app_server_protocol::RemoteControlEnableResponse;
 use codex_app_server_protocol::RemoteControlPairingStartParams;
 use codex_app_server_protocol::RemoteControlPairingStartResponse;
 use codex_app_server_protocol::RemoteControlStatusChangedNotification;
+use codex_app_server_protocol::RemoteControlStatusReadResponse;
 use codex_app_server_protocol::RequestId;
+use futures::FutureExt;
 use serde::de::DeserializeOwned;
 use tokio::io::AsyncRead;
 use tokio::io::AsyncWrite;
@@ -24,6 +25,7 @@ use tokio::time::sleep;
 use tokio::time::timeout;
 use tokio_tungstenite::WebSocketStream;
 
+use crate::RemoteControlMode;
 use crate::RemoteControlReadyStatus;
 use crate::client;
 
@@ -36,25 +38,115 @@ const INVALID_PARAMS_ERROR_CODE: i64 = -32602;
 enum RemoteControlRpcResponse<T> {
     Success(T),
     InvalidParams,
+    Failed(anyhow::Error),
 }
 
-pub(crate) async fn enable_remote_control(socket_path: &Path) -> Result<RemoteControlReadyStatus> {
-    let mut websocket = client::connect(socket_path).await?;
-    enable_remote_control_with_timeout(&mut websocket, REMOTE_CONTROL_READY_TIMEOUT).await
+// The CLI may already hold daemon.lock. Bound setup and each RPC, including
+// sends and any fallback. An unrelated notification mustn't restart the timer.
+async fn managed_client(socket_path: &Path) -> Result<WebSocketStream<codex_uds::UnixStream>> {
+    timeout(client::CONTROL_SOCKET_RESPONSE_TIMEOUT, async {
+        let mut websocket = client::connect(socket_path).await?;
+        initialize_client(&mut websocket).await?;
+        Ok(websocket)
+    })
+    .await
+    .context("timed out opening the remote control connection")?
 }
 
-pub(crate) async fn disable_remote_control(socket_path: &Path) -> Result<RemoteControlReadyStatus> {
-    let mut websocket = client::connect(socket_path).await?;
-    initialize_client(&mut websocket).await?;
-    let params = serde_json::to_value(RemoteControlDisableParams { ephemeral: true })?;
-    let response: RemoteControlDisableResponse = request_remote_control_with_legacy_fallback(
-        &mut websocket,
-        "remoteControl/disable",
-        params,
+async fn read_status(
+    websocket: &mut WebSocketStream<codex_uds::UnixStream>,
+) -> Result<RemoteControlReadyStatus> {
+    let response: RemoteControlStatusReadResponse = timeout(
+        client::CONTROL_SOCKET_RESPONSE_TIMEOUT,
+        request_remote_control_with_legacy_fallback(
+            websocket,
+            "remoteControl/status/read",
+            serde_json::Value::Null,
+        ),
     )
-    .await?;
-    websocket.close(None).await.ok();
-    Ok(RemoteControlReadyStatus::from(response))
+    .await
+    .context("timed out waiting for remoteControl/status/read response")??;
+    Ok(RemoteControlReadyStatus {
+        status: response.status,
+        server_name: response.server_name,
+        environment_id: response.environment_id,
+        timed_out: false,
+    })
+}
+
+pub(crate) async fn read_remote_control_status(
+    socket_path: &Path,
+    wait: bool,
+) -> Result<RemoteControlReadyStatus> {
+    let mut websocket = managed_client(socket_path).await?;
+    let mut latest = read_status(&mut websocket).await?;
+    if wait && latest.status == RemoteControlConnectionStatus::Connecting {
+        latest =
+            wait_for_remote_control_status(&mut websocket, latest, REMOTE_CONTROL_READY_TIMEOUT)
+                .await?;
+        // A notification can overtake a reply that's still reporting
+        // Connecting. Read the current state before reporting a timeout.
+        if latest.timed_out
+            && let Ok(current) = read_status(&mut websocket).await
+        {
+            latest = current;
+            latest.timed_out = latest.status == RemoteControlConnectionStatus::Connecting;
+        }
+    }
+    let _ = websocket.close(None).now_or_never();
+    Ok(latest)
+}
+
+// The caller holds daemon.lock through the settings write. Wait for the local
+// toggle, not the relay connection. Retrying without ephemeral would also ask
+// the server to save an account preference.
+pub(crate) async fn set_remote_control_ephemeral(
+    socket_path: &Path,
+    mode: RemoteControlMode,
+) -> Result<()> {
+    let mut websocket = managed_client(socket_path).await?;
+    let (method, params) = match mode {
+        RemoteControlMode::Enabled => (
+            "remoteControl/enable",
+            serde_json::to_value(RemoteControlEnableParams { ephemeral: true })?,
+        ),
+        RemoteControlMode::Disabled => (
+            "remoteControl/disable",
+            serde_json::to_value(RemoteControlDisableParams { ephemeral: true })?,
+        ),
+    };
+    let response = timeout(client::CONTROL_SOCKET_RESPONSE_TIMEOUT, async {
+        send_remote_control_request(
+            &mut websocket,
+            REMOTE_CONTROL_REQUEST_ID.clone(),
+            method,
+            Some(params),
+        )
+        .await?;
+        read_remote_control_response::<_, RemoteControlStatusReadResponse>(
+            &mut websocket,
+            &REMOTE_CONTROL_REQUEST_ID,
+            method,
+            /*message_timeout*/ None,
+        ).await
+    })
+    .await
+    .with_context(|| format!("timed out waiting for {method} response"))
+    .and_then(|response| response)
+    .context("Could not confirm the change. Check remote control status before retrying. The running server may have changed without saving the daemon preference.")?;
+    let response = match response {
+        RemoteControlRpcResponse::Success(response) => response,
+        RemoteControlRpcResponse::InvalidParams => {
+            return Err(anyhow!("{method} rejected an ephemeral change"));
+        }
+        RemoteControlRpcResponse::Failed(error) => return Err(error),
+    };
+    if (response.status != RemoteControlConnectionStatus::Disabled) != mode.is_enabled() {
+        return Err(anyhow!("{method} returned an incompatible relay status"));
+    }
+    // Don't turn a confirmed change into a failure while closing the socket
+    let _ = websocket.close(None).now_or_never();
+    Ok(())
 }
 
 pub(crate) async fn start_pairing(socket_path: &Path) -> Result<RemoteControlPairingStartResponse> {
@@ -83,6 +175,7 @@ async fn start_pairing_inner(socket_path: &Path) -> Result<RemoteControlPairingS
     .await?
     {
         RemoteControlRpcResponse::Success(response) => response,
+        RemoteControlRpcResponse::Failed(error) => return Err(error),
         RemoteControlRpcResponse::InvalidParams => {
             return Err(anyhow!(
                 "remoteControl/pairing/start rejected manual pairing parameters"
@@ -186,6 +279,7 @@ where
     .await?
     {
         RemoteControlRpcResponse::Success(response) => Ok(response),
+        RemoteControlRpcResponse::Failed(error) => Err(error),
         RemoteControlRpcResponse::InvalidParams => {
             send_remote_control_request(
                 websocket,
@@ -203,6 +297,7 @@ where
             .await?
             {
                 RemoteControlRpcResponse::Success(response) => Ok(response),
+                RemoteControlRpcResponse::Failed(error) => Err(error),
                 RemoteControlRpcResponse::InvalidParams => {
                     Err(anyhow!("{method} rejected legacy params"))
                 }
@@ -266,7 +361,12 @@ where
                 return Ok(RemoteControlRpcResponse::InvalidParams);
             }
             JSONRPCMessage::Error(err) if err.id == *request_id => {
-                return Err(anyhow!("{method} failed: {}", err.error.message));
+                // A server error isn't a lost acknowledgment. Keep the reason
+                // separate from failures sending or reading the request.
+                return Ok(RemoteControlRpcResponse::Failed(anyhow!(
+                    "{method} failed: {}",
+                    err.error.message
+                )));
             }
             JSONRPCMessage::Notification(notification)
                 if remote_control_status_notification(&notification).is_some() =>
@@ -325,23 +425,6 @@ fn remote_control_status_notification(
 impl From<RemoteControlEnableResponse> for RemoteControlReadyStatus {
     fn from(response: RemoteControlEnableResponse) -> Self {
         let RemoteControlEnableResponse {
-            status,
-            server_name,
-            installation_id: _,
-            environment_id,
-        } = response;
-        Self {
-            status,
-            server_name,
-            environment_id,
-            timed_out: false,
-        }
-    }
-}
-
-impl From<RemoteControlDisableResponse> for RemoteControlReadyStatus {
-    fn from(response: RemoteControlDisableResponse) -> Self {
-        let RemoteControlDisableResponse {
             status,
             server_name,
             installation_id: _,
@@ -529,7 +612,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn disable_remote_control_retries_without_params_for_older_servers() -> Result<()> {
+    async fn disable_remote_control_requests_an_ephemeral_change() -> Result<()> {
         let dir = TempDir::new()?;
         let socket_path = dir.path().join("app-server.sock");
         let listener = UnixListener::bind(&socket_path).await?;
@@ -547,50 +630,19 @@ mod tests {
             );
             client::send_message(
                 &mut websocket,
-                &JSONRPCMessage::Error(JSONRPCError {
-                    id: REMOTE_CONTROL_REQUEST_ID,
-                    error: JSONRPCErrorError {
-                        code: INVALID_PARAMS_ERROR_CODE,
-                        message: "Invalid params".to_string(),
-                        data: None,
-                    },
-                }),
-            )
-            .await?;
-            let fallback = client::read_message(&mut websocket).await?;
-            let JSONRPCMessage::Request(fallback) = fallback else {
-                panic!("expected fallback remoteControl/disable request");
-            };
-            assert_eq!(fallback.id, REMOTE_CONTROL_REQUEST_ID);
-            assert_eq!(fallback.method, "remoteControl/disable");
-            assert_eq!(fallback.params, None);
-            client::send_message(
-                &mut websocket,
                 &JSONRPCMessage::Response(JSONRPCResponse {
                     id: REMOTE_CONTROL_REQUEST_ID,
-                    result: serde_json::to_value(RemoteControlDisableResponse::from(
-                        remote_control_status(
-                            RemoteControlConnectionStatus::Disabled,
-                            /*environment_id*/ None,
-                        ),
+                    result: serde_json::to_value(remote_control_status(
+                        RemoteControlConnectionStatus::Disabled,
+                        /*environment_id*/ None,
                     ))?,
                 }),
             )
-            .await?;
-            Ok::<_, anyhow::Error>(())
+            .await
         });
 
-        let status = disable_remote_control(&socket_path).await?;
+        set_remote_control_ephemeral(&socket_path, RemoteControlMode::Disabled).await?;
         server_task.await??;
-        assert_eq!(
-            status,
-            RemoteControlReadyStatus {
-                status: RemoteControlConnectionStatus::Disabled,
-                server_name: TEST_SERVER_NAME.to_string(),
-                environment_id: None,
-                timed_out: false,
-            }
-        );
         Ok(())
     }
 

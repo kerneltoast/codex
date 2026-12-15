@@ -818,8 +818,11 @@ impl Daemon {
 
     async fn ensure_remote_control_ready(&self) -> Result<RemoteControlReadyOutput> {
         let daemon = self.ensure_remote_control_started().await?;
-        let remote_control =
-            remote_control_client::enable_remote_control(&self.socket_path).await?;
+        let remote_control = remote_control_client::read_remote_control_status(
+            &self.socket_path,
+            /*wait*/ true,
+        )
+        .await?;
         Ok(RemoteControlReadyOutput {
             daemon,
             remote_control,
@@ -848,63 +851,64 @@ impl Daemon {
             ));
         }
 
-        if settings.remote_control_enabled == remote_control_enabled {
-            let info = if backend.is_some() {
-                Some(self.wait_until_ready().await?)
-            } else {
-                None
-            };
-            if info.is_some() {
-                match mode {
-                    RemoteControlMode::Enabled => {
-                        remote_control_client::enable_remote_control(&self.socket_path).await?;
-                    }
-                    RemoteControlMode::Disabled => {
-                        remote_control_client::disable_remote_control(&self.socket_path).await?;
-                    }
-                }
-            }
-            return Ok(self.remote_control_output(
-                already_remote_control_status(mode),
-                backend.map(|_| BackendKind::Pid),
-                remote_control_enabled,
-                info.map(|info| info.app_server_version),
-            ));
-        }
-
-        if backend.is_some() {
-            self.ensure_managed_codex_bin()?;
-        }
-        settings.remote_control_enabled = remote_control_enabled;
-        settings.save(&self.settings_file).await?;
-
-        let app_server_version = if let Some(backend) = backend {
-            if let Err(err) = thread_recovery::discard_pending(self) {
-                eprintln!(
-                    "warning: failed to clear stale recovery before remote-control restart: {err}"
-                );
-            }
-            backend
-                .stop_with_grace(settings.shutdown_grace_seconds)
-                .await?;
-            let _ = self.start_managed_backend(&settings).await?;
+        let mut previous_runtime_mode = None;
+        let info = if backend.is_some() {
             let info = self.wait_until_ready().await?;
-            if let Err(err) = self.ensure_managed_updater(&settings).await {
-                eprintln!(
-                    "warning: failed to ensure managed updater after remote-control change: {err:#}"
-                );
-            }
-            Some(info.app_server_version)
+            previous_runtime_mode = Some(
+                if remote_control_client::read_remote_control_status(
+                    &self.socket_path,
+                    /*wait*/ false,
+                )
+                .await?
+                .status
+                    == RemoteControlConnectionStatus::Disabled
+                {
+                    RemoteControlMode::Disabled
+                } else {
+                    RemoteControlMode::Enabled
+                },
+            );
+            // The control RPC changes only the remote transport. Restarting the
+            // app server would interrupt its active threads and local TUI clients.
+            // Use an ephemeral RPC while holding the lifecycle lock: this caller
+            // persists the preference after the running server accepts it.
+            self.update_running_remote_control(mode).await?;
+            Some(info)
         } else {
             None
         };
 
+        let changed = settings.remote_control_enabled != remote_control_enabled;
+        if changed {
+            settings.remote_control_enabled = remote_control_enabled;
+            if let Err(error) = settings.save(&self.settings_file).await {
+                if let Some(previous_mode) = previous_runtime_mode {
+                    self.update_running_remote_control(previous_mode)
+                        .await
+                        .with_context(|| {
+                            format!(
+                                "failed to save remote-control preference ({error:#}); also failed to restore the running setting"
+                            )
+                        })?;
+                }
+                return Err(error).context("failed to save remote-control preference");
+            }
+        }
+
         Ok(self.remote_control_output(
-            remote_control_status(mode),
-            app_server_version.as_ref().map(|_| BackendKind::Pid),
+            if changed {
+                remote_control_status(mode)
+            } else {
+                already_remote_control_status(mode)
+            },
+            backend.map(|_| BackendKind::Pid),
             remote_control_enabled,
-            app_server_version,
+            info.map(|info| info.app_server_version),
         ))
+    }
+
+    async fn update_running_remote_control(&self, mode: RemoteControlMode) -> Result<()> {
+        remote_control_client::set_remote_control_ephemeral(&self.socket_path, mode).await
     }
 
     async fn bootstrap_locked(&self, options: BootstrapOptions) -> Result<BootstrapOutput> {

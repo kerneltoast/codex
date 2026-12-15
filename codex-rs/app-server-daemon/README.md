@@ -172,9 +172,12 @@ JSON-RPC initialize handshake on the Unix control socket.
 
 `restart` stops any managed daemon and starts it again.
 
-`enable-remote-control` and `disable-remote-control` persist the launch setting
-for future starts. If a managed app-server is already running, they restart it
-so the new setting takes effect immediately.
+`enable-remote-control` and `disable-remote-control` persist the launch preference
+for future starts. For an already-running daemon, they change its remote transport
+in place, preserving the PID, active threads, and local clients. A stopped daemon
+remains stopped. A rejected RPC leaves the saved preference unchanged. If saving
+fails after a live transition, the caller attempts to restore the previous live
+remote-control state and reports any failure.
 
 Top-level `codex remote-control start` enables and persists remote control for
 the managed daemon, overriding a saved disabled value. It starts or bootstraps

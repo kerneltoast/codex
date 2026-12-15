@@ -24,6 +24,29 @@ use std::fs::TryLockError;
 use std::io;
 use std::path::PathBuf;
 
+struct DaemonPreference {
+    path: PathBuf,
+    contents: String,
+    _lock: fs::File,
+}
+
+impl DaemonPreference {
+    async fn save(self) -> Result<(), JSONRPCErrorError> {
+        tokio::task::spawn_blocking(move || {
+            let _lock = self._lock;
+            write_atomically(&self.path, &self.contents)
+        })
+        .await
+        .map_err(io::Error::other)
+        .and_then(|result| result)
+        .map_err(|err| {
+            internal_error(format!(
+                "Remote control changed, but the daemon startup preference couldn't be saved: {err}"
+            ))
+        })
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct RemoteControlRequestProcessor {
     remote_control_handle: Option<RemoteControlHandle>,
@@ -47,16 +70,19 @@ impl RemoteControlRequestProcessor {
         let status = if ephemeral {
             handle.enable_ephemeral().map_err(map_enable_error)?
         } else {
-            handle
-                .enable(app_server_client_name)
-                .await
-                .map_err(map_update_error)?
-        };
-        if !ephemeral {
-            self.persist_daemon_preference(/*enabled*/ true)
+            let preference = self
+                .prepare_daemon_preference(/*enabled*/ true)
                 .await
                 .map_err(map_update_error)?;
-        }
+            let status = handle
+                .enable(app_server_client_name)
+                .await
+                .map_err(map_update_error)?;
+            if let Some(preference) = preference {
+                preference.save().await?;
+            }
+            status
+        };
         Ok(RemoteControlEnableResponse::from(status))
     }
 
@@ -69,22 +95,28 @@ impl RemoteControlRequestProcessor {
         let status = if ephemeral {
             handle.disable_ephemeral().await
         } else {
-            handle
-                .disable(app_server_client_name)
-                .await
-                .map_err(map_update_error)?
-        };
-        if !ephemeral {
-            self.persist_daemon_preference(/*enabled*/ false)
+            let preference = self
+                .prepare_daemon_preference(/*enabled*/ false)
                 .await
                 .map_err(map_update_error)?;
-        }
+            let status = handle
+                .disable(app_server_client_name)
+                .await
+                .map_err(map_update_error)?;
+            if let Some(preference) = preference {
+                preference.save().await?;
+            }
+            status
+        };
         Ok(RemoteControlDisableResponse::from(status))
     }
 
-    async fn persist_daemon_preference(&self, enabled: bool) -> io::Result<()> {
+    async fn prepare_daemon_preference(
+        &self,
+        enabled: bool,
+    ) -> io::Result<Option<DaemonPreference>> {
         let Some(path) = self.daemon_settings_file.clone() else {
-            return Ok(());
+            return Ok(None);
         };
         tokio::task::spawn_blocking(move || {
             if let Some(parent) = path.parent() {
@@ -96,11 +128,18 @@ impl RemoteControlRequestProcessor {
                 .read(true)
                 .write(true)
                 .open(path.with_file_name("daemon.lock"))?;
-            // The daemon may be waiting for this RPC during shutdown. Never wait
-            // for it: a concurrent lifecycle operation wins over RPC persistence.
+            // A lifecycle operation may be waiting for an RPC from this server.
+            // Reject a competing durable change before touching either the
+            // transport or its account preference. The daemon's own ephemeral
+            // RPC doesn't need to acquire the lock again.
             match lock.try_lock() {
                 Ok(()) => {}
-                Err(TryLockError::WouldBlock) => return Ok(()),
+                Err(TryLockError::WouldBlock) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "another daemon operation is in progress",
+                    ));
+                }
                 Err(TryLockError::Error(err)) => return Err(err),
             }
             let mut settings: Map<String, Value> = match fs::read(&path) {
@@ -109,7 +148,11 @@ impl RemoteControlRequestProcessor {
                 Err(err) => return Err(err),
             };
             settings.insert("remoteControlEnabled".to_string(), Value::Bool(enabled));
-            write_atomically(&path, &serde_json::to_string_pretty(&settings)?)
+            Ok(Some(DaemonPreference {
+                path,
+                contents: serde_json::to_string_pretty(&settings)?,
+                _lock: lock,
+            }))
         })
         .await
         .map_err(io::Error::other)?

@@ -790,7 +790,8 @@ async fn managed_rpc_persists_unless_daemon_lock_is_busy() -> Result<()> {
         "remoteControl/enable",
         json!(null),
     )
-    .await?;
+    .await
+    .expect_err("a busy daemon can't commit the preference");
     assert_eq!(tokio::fs::read(&settings_file).await?, settings);
     Ok(())
 }
