@@ -1552,6 +1552,27 @@ impl Session {
                     }),
                 });
             }
+            if codex_models_manager::model_info::is_gpt_6_model(
+                session_configuration
+                    .step_settings
+                    .collaboration_mode
+                    .model(),
+            ) && let Some(message) =
+                codex_models_manager::model_info::gpt_6_instructions_drift_warning(
+                    &models_manager
+                        .model_catalog_with_origins(
+                            RefreshStrategy::InMemory,
+                            config.http_client_factory(),
+                        )
+                        .await,
+                )
+            {
+                tracing::warn!("{message}");
+                post_session_configured_events.push(Event {
+                    id: "".to_owned(),
+                    msg: EventMsg::Warning(WarningEvent { message }),
+                });
+            }
             let effective_config = config.config_layer_stack.effective_config();
             let config_path = config.codex_home.join(CONFIG_TOML_FILE);
             if let Some(event) = unstable_features_warning_event(

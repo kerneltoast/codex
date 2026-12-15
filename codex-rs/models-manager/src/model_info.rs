@@ -14,6 +14,11 @@ use crate::config::ModelsManagerConfig;
 use codex_utils_output_truncation::approx_bytes_for_tokens;
 use tracing::warn;
 
+mod gpt_6;
+
+pub use gpt_6::gpt_6_instructions_drift_warning;
+pub use gpt_6::is_gpt_6_model;
+
 pub const BASE_INSTRUCTIONS: &str = include_str!("../prompt.md");
 const PERSONALITY_SECTION_HEADER: &str = "# Personality";
 
@@ -44,6 +49,7 @@ pub fn with_config_overrides(mut model: ModelInfo, config: &ModelsManagerConfig)
         };
     }
 
+    gpt_6::apply_default_instructions(&mut model, config);
     if let Some(base_instructions) = &config.base_instructions {
         let model_messages = model.model_messages.get_or_insert_default();
         model_messages.instructions_template = Some(base_instructions.as_str().into());
