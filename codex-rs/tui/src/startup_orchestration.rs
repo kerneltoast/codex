@@ -769,30 +769,25 @@ pub(super) async fn run_main_inner(
                     codex_app_server_daemon::start_with_features_classified(&Default::default())
                         .await;
                 daemon_telemetry::record_start(&config, &result).await;
-                match result.map_err(|err| err.error) {
-                    Ok(output) => Ok(Some(output)),
-                    #[cfg(windows)]
-                    Err(err) if err.is::<codex_app_server_daemon::DetachedLaunchRestricted>() => {
-                        Ok(None)
-                    }
-                    Err(err) => Err(std::io::Error::other(format!(
-                        "{err:#}\n{}",
-                        daemon_startup::FAILURE_HINT
-                    ))),
-                }
+                daemon_startup::implicit_start_result(result.map_err(|err| err.error))
             })
             .await??;
-        if let Some(output) = output {
-            managed_daemon = output.backend.is_some();
-            app_server_target = AppServerTarget::LocalDaemon {
-                endpoint: RemoteAppServerEndpoint::UnixSocket {
-                    socket_path: AbsolutePathBuf::from_absolute_path_checked(output.socket_path)?,
-                },
-                allow_embedded_fallback: false,
-            };
-        } else {
-            app_server_target = AppServerTarget::Embedded;
-            daemon_exclusion = Some("this Windows launcher");
+        match output {
+            daemon_startup::ImplicitStartOutcome::Daemon(output) => {
+                managed_daemon = output.backend.is_some();
+                app_server_target = AppServerTarget::LocalDaemon {
+                    endpoint: RemoteAppServerEndpoint::UnixSocket {
+                        socket_path: AbsolutePathBuf::from_absolute_path_checked(
+                            output.socket_path,
+                        )?,
+                    },
+                    allow_embedded_fallback: false,
+                };
+            }
+            daemon_startup::ImplicitStartOutcome::Embedded(reason) => {
+                app_server_target = AppServerTarget::Embedded;
+                daemon_exclusion = Some(reason);
+            }
         }
     }
     let compatibility_warning = daemon_recovery::check(

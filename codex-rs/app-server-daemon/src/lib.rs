@@ -21,6 +21,7 @@ mod managed_install;
 mod prepare_install;
 mod release_pruning;
 pub use prepare_install::InstallRequest;
+pub use prepare_install::MissingLocalPackage;
 pub use prepare_install::update_from_cli;
 mod remote_control_client;
 mod settings;

@@ -1,8 +1,9 @@
 //! Local daemon launch policy. Explicit embedded launches never discover or start a daemon;
 //! optional attachment may fall back to embedded mode, while automatic launches
 //! require a compatible shared server and a successful connection, except when
-//! the Windows launcher forbids detaching a missing server. Elevated local
-//! Windows sessions use explicit embedded behavior before discovery or startup.
+//! an unpackaged CLI cannot seed a missing server or the Windows launcher forbids
+//! detaching it. Elevated local Windows sessions use explicit embedded behavior
+//! before discovery or startup.
 //! Explicit feature overrides are compared with the daemon's reported
 //! configuration; removed features are inert, and unreported features are assumed disabled.
 
@@ -28,6 +29,29 @@ pub(super) fn is_builtin_oss_provider(provider: &str) -> bool {
         codex_model_provider_info::OLLAMA_OSS_PROVIDER_ID
             | codex_model_provider_info::LMSTUDIO_OSS_PROVIDER_ID
     )
+}
+
+pub(super) enum ImplicitStartOutcome {
+    Daemon(codex_app_server_daemon::LifecycleOutput),
+    Embedded(&'static str),
+}
+
+/// Only implicit TUI launches may recover from an unavailable package or launcher.
+/// Corrupt selected packages and failed daemon connections remain actionable errors.
+pub(super) fn implicit_start_result(
+    result: anyhow::Result<codex_app_server_daemon::LifecycleOutput>,
+) -> std::io::Result<ImplicitStartOutcome> {
+    match result {
+        Ok(output) => Ok(ImplicitStartOutcome::Daemon(output)),
+        Err(error) if error.is::<codex_app_server_daemon::MissingLocalPackage>() => Ok(
+            ImplicitStartOutcome::Embedded("a CLI without a complete local package"),
+        ),
+        #[cfg(windows)]
+        Err(error) if error.is::<codex_app_server_daemon::DetachedLaunchRestricted>() => {
+            Ok(ImplicitStartOutcome::Embedded("this Windows launcher"))
+        }
+        Err(error) => Err(std::io::Error::other(format!("{error:#}\n{FAILURE_HINT}"))),
+    }
 }
 
 /// Returns whether `codex_home` is on a Windows-mounted WSL filesystem.

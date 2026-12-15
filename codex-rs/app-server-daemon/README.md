@@ -31,6 +31,13 @@ so its executor selection is preserved. If an implicitly discovered daemon canno
 initialize the connection, the TUI starts an embedded server instead. Explicit
 `--remote` endpoints remain authoritative and report connection failures.
 
+`--no-daemon` forces an embedded launch. An explicit
+`features.daemon_auto_start=false` prevents automatic startup; an existing
+compatible daemon can still be discovered. A bare executable that cannot supply
+a complete initial daemon package retains a working embedded TUI. An existing
+broken package selection or failed daemon connection is not silently replaced
+with a new installation.
+
 ## Commands
 
 ```sh
