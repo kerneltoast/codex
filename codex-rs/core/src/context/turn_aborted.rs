@@ -11,6 +11,7 @@ pub(crate) struct TurnAborted {
 impl TurnAborted {
     pub(crate) const INTERRUPTED_GUIDANCE: &'static str = "The user interrupted the previous turn on purpose. Any running unified exec processes may still be running in the background. If any tools/commands were aborted, they may have partially executed.";
     pub(crate) const INTERRUPTED_NEUTRAL_GUIDANCE: &'static str = "The previous turn was interrupted on purpose. Any running unified exec processes may still be running in the background. If any tools/commands were aborted, they may have partially executed.";
+    pub(crate) const USAGE_LIMIT_GUIDANCE: &'static str = "The previous turn stopped because the service reported a usage or spending limit. Recorded tool results may include work that has not been reviewed, and tool actions may have completed or partially executed. Inspect those results and current state before repeating actions; background processes may still be running. This notice does not establish task completion or that the limit has cleared, and is not a request to retry.";
 
     pub(crate) fn new(guidance: impl Into<String>) -> Self {
         Self {

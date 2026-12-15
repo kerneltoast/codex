@@ -325,6 +325,17 @@ impl ThreadState {
         {
             summary.last_agent_message = Some(ThreadItem::from(payload));
         }
+        if let EventMsg::TurnComplete(payload) = event
+            && let Some(error) = &payload.error
+        {
+            // The terminal payload is authoritative even if the separate Error event was
+            // not observed. Project it before status, read-state, and completion consumers
+            // take the summary, using the event's routing ID for forwarded/late turns.
+            self.turn_summaries
+                .entry(event_turn_id.to_owned())
+                .or_default()
+                .last_error = Some(error.clone().into());
+        }
         if matches!(event, EventMsg::TurnAborted(_) | EventMsg::TurnComplete(_)) {
             self.last_terminal_turn_id = Some(event_turn_id.to_string());
         }

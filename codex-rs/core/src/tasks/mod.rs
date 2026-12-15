@@ -134,9 +134,12 @@ pub(crate) fn interrupted_turn_history_marker(
         }
         (InterruptedTurnHistoryMarker::ContextualUser, true)
         | (InterruptedTurnHistoryMarker::Developer, _) => {
-            let marker = crate::context::TurnAborted::new(
-                crate::context::TurnAborted::INTERRUPTED_NEUTRAL_GUIDANCE,
-            );
+            let guidance = if cause.is_some_and(CodexErrorInfo::is_usage_limit) {
+                crate::context::TurnAborted::USAGE_LIMIT_GUIDANCE
+            } else {
+                crate::context::TurnAborted::INTERRUPTED_NEUTRAL_GUIDANCE
+            };
+            let marker = crate::context::TurnAborted::new(guidance);
             let (_, content) = marker.render_fragment().into_parts();
             Some(RenderedFragment::new("developer", content).into())
         }
@@ -144,7 +147,7 @@ pub(crate) fn interrupted_turn_history_marker(
 }
 
 fn is_automatic_rollout_stop(cause: &CodexErrorInfo) -> bool {
-    matches!(cause, CodexErrorInfo::SessionBudgetExceeded)
+    matches!(cause, CodexErrorInfo::SessionBudgetExceeded) || cause.is_usage_limit()
 }
 
 fn emit_turn_network_proxy_metric(
