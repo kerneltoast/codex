@@ -81,6 +81,9 @@ pub(crate) fn prefetch(
                 .await
                 .ok()?;
             let fetched = response.notice?;
+            if fetched.title == "Set up security for Daybreak mode" {
+                return None;
+            }
             let identity = Identity {
                 account: fetched.account_id,
                 user: fetched.user_id,
