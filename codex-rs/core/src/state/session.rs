@@ -71,6 +71,10 @@ impl ReasoningEffortPin {
     }
 }
 
+// A response can settle after another turn has started. Keep its subtotal with
+// the owner, including any outstanding speculative compaction.
+struct TurnSubtotal(TokenUsage);
+
 /// Persistent, session-scoped state previously stored directly on `Session`.
 pub(crate) struct SessionState {
     pub(crate) session_configuration: SessionConfiguration,
@@ -96,6 +100,12 @@ pub(crate) struct SessionState {
     pub(crate) history_reset: CancellationToken,
     pub(crate) latest_rate_limits: Option<RateLimitSnapshot>,
     pub(crate) latest_token_usage_record: Option<TokenUsageRecord>,
+    /// A checkpoint can outlive the regular turn's in-memory extensions
+    pub(crate) regular_turn_usage: Option<(String, TokenUsage)>,
+    pub(crate) api_cost: crate::api_cost::ApiCostLedger,
+    pub(crate) usage_replay: crate::api_cost::UsageReplay,
+    pub(crate) defer_linked_cost: bool,
+    pub(crate) recorded_response_usage: HashSet<String>,
     pub(crate) mcp_dependency_prompted: HashSet<String>,
     /// Settings used by the latest regular user turn, used for turn-to-turn
     /// model/realtime handling on subsequent regular turns (including full-context
@@ -158,7 +168,12 @@ impl SessionState {
             history_reset: CancellationToken::new(),
             latest_rate_limits: None,
             latest_token_usage_record: None,
+            regular_turn_usage: None,
             last_sampling_cot_removed: None,
+            api_cost: crate::api_cost::ApiCostLedger::default(),
+            usage_replay: Default::default(),
+            defer_linked_cost: false,
+            recorded_response_usage: HashSet::new(),
             mcp_dependency_prompted: HashSet::new(),
             previous_turn_settings: None,
             last_started_turn_id: None,
@@ -236,10 +251,17 @@ impl SessionState {
         let invalidate_reviews = match replacement {
             HistoryReplacement::Compaction {
                 reviewer_compaction_hash,
-            } => self
-                .history
-                .replace_compacted(items, reviewer_compaction_hash.as_deref()),
+            } => {
+                // The old count doesn't measure the replacement. Keep its
+                // target for the thread price until the recount.
+                if let crate::api_cost::UsageReplay::Count(id, _) = &self.usage_replay {
+                    self.usage_replay = crate::api_cost::UsageReplay::Receipt(id.clone());
+                }
+                self.history
+                    .replace_compacted(items, reviewer_compaction_hash.as_deref())
+            }
             HistoryReplacement::Reset => {
+                self.usage_replay = crate::api_cost::UsageReplay::Invalidated;
                 self.turn_attribution = None;
                 self.restored_turn_routing = None;
                 self.pending_recorded_mail_sequence = 0;
@@ -259,6 +281,19 @@ impl SessionState {
         self.history.set_token_info(info);
     }
 
+    pub(crate) fn turn_usage(&self, thread_id: ThreadId, turn_id: &str) -> Option<TokenUsage> {
+        self.regular_turn_usage
+            .as_ref()
+            .filter(|(id, _)| id == turn_id)
+            .map(|(_, usage)| usage.clone())
+            .or_else(|| {
+                self.latest_token_usage_record
+                    .as_ref()
+                    .filter(|record| record.thread_id == thread_id && record.turn_id == turn_id)
+                    .map(|record| record.turn_token_usage.clone())
+            })
+    }
+
     pub(crate) fn record_token_usage(
         &mut self,
         thread_id: ThreadId,
@@ -267,15 +302,42 @@ impl SessionState {
         response_id: String,
         sampling_model: Option<&str>,
         usage: &TokenUsage,
+        api_cost: Option<codex_protocol::ApiResponseCost>,
     ) -> TokenUsageRecord {
-        let mut turn_token_usage = self
-            .latest_token_usage_record
-            .as_ref()
-            .filter(|record| record.turn_id == turn.sub_id)
-            .map_or_else(TokenUsage::default, |record| {
-                record.turn_token_usage.clone()
+        // Settlement can precede the consumer that holds the sampling settings.
+        // Its captured API cost still identifies the model used by this request.
+        let model = sampling_model
+            .or_else(|| api_cost.as_ref().map(|cost| cost.model.as_str()))
+            .unwrap_or(&turn.turn_metadata_state.turn_model)
+            .to_owned();
+        let api_cost = api_cost
+            .and_then(|cost| self.api_cost.record(&response_id, cost, usage.input_tokens))
+            .or_else(|| {
+                self.api_cost
+                    .total()
+                    .map(|total| codex_protocol::ApiCostRecord {
+                        response: None,
+                        total,
+                    })
             });
+        // The session lock serializes the read and replacement across model
+        // changes and any responses still owned by this turn.
+        let mut turn_token_usage = turn
+            .extension_data
+            .get::<TurnSubtotal>()
+            .map(|subtotal| subtotal.0.clone())
+            .or_else(|| self.turn_usage(thread_id, &turn.sub_id))
+            .unwrap_or_default();
         turn_token_usage.add_assign(usage);
+        turn.extension_data
+            .insert(TurnSubtotal(turn_token_usage.clone()));
+        if self
+            .turn_attribution
+            .as_ref()
+            .is_some_and(|t| t.turn_id == turn.sub_id)
+        {
+            self.regular_turn_usage = Some((turn.sub_id.clone(), turn_token_usage.clone()));
+        }
         let mut thread_token_usage = self
             .latest_token_usage_record
             .as_ref()
@@ -289,15 +351,21 @@ impl SessionState {
             session_id,
             root_turn_id: turn.root_turn_id(),
             response_id,
-            model: Some(
-                sampling_model
-                    .unwrap_or(&turn.turn_metadata_state.turn_model)
-                    .to_owned(),
-            ),
+            model: Some(model),
             usage: usage.clone(),
             turn_token_usage,
             thread_token_usage,
+            api_cost,
         };
+        // An interrupted request can report usage before the first count. A
+        // later receipt mustn't displace a usable count.
+        if record.api_cost.is_some()
+            && !matches!(self.usage_replay, crate::api_cost::UsageReplay::Count(..))
+            && self.last_started_turn_id.as_deref() == Some(record.turn_id.as_str())
+            && !record.turn_id.trim().is_empty()
+        {
+            self.usage_replay = crate::api_cost::UsageReplay::Receipt(record.turn_id.clone());
+        }
         self.latest_token_usage_record = Some(record.clone());
         record
     }

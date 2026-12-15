@@ -2259,7 +2259,9 @@ fn should_process_notification(
             notification.thread_id == thread_id && notification.turn_id == turn_id
         }
         ServerNotification::ThreadTokenUsageUpdated(notification) => {
-            notification.thread_id == thread_id && notification.turn_id == turn_id
+            notification.thread_id == thread_id
+                && notification.turn_id == turn_id
+                && notification.token_usage.has_token_counts()
         }
         ServerNotification::TurnCompleted(notification) => {
             notification.thread_id == thread_id && notification.turn.id == turn_id

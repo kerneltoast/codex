@@ -2956,6 +2956,7 @@ async fn spawn_agent_fork_sanitizes_inherited_compaction_metadata() {
 
     let (parent_thread_id, parent_thread) = harness.start_paginated_thread().await;
     let parent_resume_metadata = codex_history::CompactionResumeMetadata {
+        api_usage: None,
         next_item_ordinal: None,
         rejected_audio_file_ids: Default::default(),
         spawn_environment_grant: None,
@@ -2983,6 +2984,7 @@ async fn spawn_agent_fork_sanitizes_inherited_compaction_metadata() {
         ..TokenUsage::default()
     };
     let parent_record = TokenUsageRecord {
+        api_cost: None,
         thread_id: parent_thread_id,
         turn_id: "parent-turn".to_string(),
         session_id: parent_thread.session.session_id(),
@@ -3054,6 +3056,7 @@ async fn spawn_agent_fork_sanitizes_inherited_compaction_metadata() {
             "child-response",
             Some(&child_usage),
             /*usage_metadata*/ None,
+            /*api_owned*/ false,
         )
         .await;
     child_thread
@@ -3109,6 +3112,7 @@ async fn spawn_agent_fork_sanitizes_inherited_compaction_metadata() {
     assert_eq!(
         child_record,
         Some(&TokenUsageRecord {
+            api_cost: None,
             thread_id: child_thread_id,
             turn_id: turn_context.sub_id.clone(),
             session_id: child_thread.session.session_id(),
@@ -4126,6 +4130,7 @@ async fn spawn_agent_full_fork_legacy_compaction_rebuilds_child_instructions_onc
                 compaction_response_id: None,
                 latest_token_usage_record: None,
                 resume_metadata: Some(codex_history::CompactionResumeMetadata {
+                    api_usage: None,
                     next_item_ordinal: None,
                     rejected_audio_file_ids: Default::default(),
                     spawn_environment_grant: None,
@@ -4267,6 +4272,7 @@ async fn spawn_agent_full_fork_legacy_compaction_rebuilds_child_instructions_onc
         assert_eq!(
             inherited_state,
             Some(codex_history::CompactionResumeMetadata {
+                api_usage: None,
                 next_item_ordinal: None,
                 rejected_audio_file_ids: Default::default(),
                 spawn_environment_grant: None,

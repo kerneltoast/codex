@@ -594,6 +594,7 @@ pub(crate) use thread_processor::ThreadRequestProcessor;
 pub(crate) use thread_processor::ThreadResumeTarget;
 pub(crate) use thread_processor::ThreadSearchDelivery;
 pub(crate) use thread_queue_processor::ThreadQueueRequestProcessor;
+pub(crate) use token_usage_replay::lock_usage_delivery;
 pub(crate) use turn_processor::TurnRequestProcessor;
 pub(crate) use windows_sandbox_processor::WindowsSandboxRequestProcessor;
 
@@ -607,7 +608,7 @@ use crate::thread_state::ThreadListenerCommand;
 use crate::thread_state::ThreadState;
 use crate::thread_state::ThreadStateManager;
 use token_usage_replay::restored_token_usage_turn_id;
-use token_usage_replay::send_thread_token_usage_update_to_connection;
+use token_usage_replay::send_restored_token_usage;
 
 fn is_chatgpt_mobile_client(name: &str) -> bool {
     matches!(

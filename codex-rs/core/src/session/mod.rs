@@ -707,8 +707,14 @@ pub(crate) fn assign_missing_item_id(
 }
 
 impl Session {
-    fn compaction_resume_metadata(&self, state: &SessionState) -> CompactionResumeMetadata {
+    fn compaction_resume_metadata(
+        &self,
+        state: &SessionState,
+        turn_id: Option<&str>,
+    ) -> CompactionResumeMetadata {
         CompactionResumeMetadata {
+            api_usage: (state.session_configuration.history_mode == ThreadHistoryMode::Paginated)
+                .then(|| self.api_usage_checkpoint(state, turn_id)),
             next_item_ordinal: None,
             rejected_audio_file_ids: state.history.rejected_audio_file_ids(),
             spawn_environment_grant: state
@@ -2968,6 +2974,16 @@ impl Session {
 
     /// Persist the event to rollout and send it to clients.
     pub(crate) async fn send_event(&self, turn_context: &TurnContext, msg: EventMsg) {
+        // Enqueuing a completion doesn't mean the turn consumed it. Report any
+        // outstanding cost update after tools drain.
+        if matches!(msg, EventMsg::TurnAborted(_) | EventMsg::TurnComplete(_))
+            && turn_context
+                .extension_data
+                .get::<api_cost::ApiCostUpdate>()
+                .is_some_and(|cost| cost.announced.get().is_none())
+        {
+            self.send_token_count_event(turn_context).await;
+        }
         self.send_event_with_metadata(turn_context, msg, None).await;
     }
 
@@ -5671,7 +5687,7 @@ impl Session {
                 .set_world_state_baseline(world_state_baseline.clone());
             let resume_metadata = CompactionResumeMetadata {
                 observation_clock_floor_ms,
-                ..self.compaction_resume_metadata(&state)
+                ..self.compaction_resume_metadata(&state, reference_context_item.turn_id.as_deref())
             };
             let compacted_item = CompactedItem {
                 message: metadata.message,
@@ -6448,12 +6464,18 @@ impl Session {
         incomplete: &ResponseIncompleteError,
         charge: crate::client_common::SamplingCharge,
     ) {
-        if let Some(response_id) = &incomplete.response_id {
+        if !charge.api_owned
+            && let Some(response_id) = &incomplete.response_id
+        {
             self.record_response_token_usage(
                 turn_context,
                 sampling_settings,
                 response_id,
                 incomplete.token_usage.as_ref(),
+                incomplete
+                    .usage_metadata
+                    .as_ref()
+                    .and_then(|metadata| metadata.api_cost.clone()),
                 /*incomplete_error*/ true,
             )
             .await;
@@ -6500,6 +6522,7 @@ impl Session {
         response_id: &str,
         usage: Option<&TokenUsage>,
         usage_metadata: Option<&ResponseUsageMetadata>,
+        api_owned: bool,
     ) {
         self.send_event(
             turn_context,
@@ -6511,41 +6534,74 @@ impl Session {
             }),
         )
         .await;
+        if api_owned {
+            return;
+        }
         self.record_response_token_usage(
             turn_context,
             sampling_settings,
             response_id,
             usage,
+            usage_metadata.and_then(|metadata| metadata.api_cost.clone()),
             /*incomplete_error*/ false,
         )
         .await;
     }
 
+    #[expect(
+        clippy::await_holding_invalid_type,
+        reason = "cumulative usage snapshots must reach the rollout in state update order"
+    )]
     pub(crate) async fn record_response_token_usage(
         &self,
         turn_context: &TurnContext,
         sampling_settings: Option<&ResolvedStepSettings>,
         response_id: &str,
         usage: Option<&TokenUsage>,
+        api_cost: Option<codex_protocol::ApiResponseCost>,
         incomplete_error: bool,
     ) {
-        let Some(usage) = usage else {
+        if usage.is_none() && api_cost.is_none() {
             return;
-        };
-        let record = self.state.lock().await.record_token_usage(
+        }
+        let provider_usage = usage;
+        let empty_usage = TokenUsage::default();
+        let usage = usage.unwrap_or(&empty_usage);
+        // A paginated resume starts at the latest checkpoint. Don't let a
+        // response append its bill between checkpoint capture and publication,
+        // where the saved total and the visible suffix would both miss it.
+        let _checkpoint = thread_settings::acquire_persistence_lock(self).await;
+        let mut state = self.state.lock().await;
+        // The response owner accounts before releasing output. Consumers may observe the same
+        // completion later; neither tokens nor costs should be added again.
+        if !state.recorded_response_usage.insert(response_id.to_owned()) {
+            return;
+        }
+        if api_cost.is_some() {
+            turn_context
+                .extension_data
+                .insert(api_cost::ApiCostUpdate::default());
+        }
+        let record = state.record_token_usage(
             self.thread_id,
             turn_context,
             self.session_id(),
             response_id.to_string(),
             sampling_settings.map(|settings| settings.model_info.slug.as_str()),
             usage,
+            api_cost,
         );
-        if let Some(model) = &record.model {
+        self.publish_api_cost(&record);
+        if provider_usage.is_some()
+            && let Some(model) = &record.model
+        {
             self.forward_guardian_usage(turn_context, model, response_id, usage, incomplete_error)
                 .await;
         }
+        // Preserve snapshot order when background compaction and sampling finish together
         self.persist_rollout_items(&[RolloutItem::TokenUsageRecord(record)])
             .await;
+        drop(state);
     }
 
     pub(crate) async fn forward_guardian_usage(
@@ -6732,23 +6788,58 @@ impl Session {
         // enqueue with the writers, without holding session state over I/O.
         // Token counts use the unbounded session event channel.
         let _checkpoint = thread_settings::acquire_persistence_lock(self).await;
-        let (event, metadata) = {
-            let state = self.state.lock().await;
+        let (event, metadata, cost, repeatable) = {
+            let mut state = self.state.lock().await;
+            let cost = turn_context.extension_data.get::<api_cost::ApiCostUpdate>();
             let (info, rate_limits) = state.token_info_and_rate_limits();
+            // A detached response can settle after another turn starts or
+            // settings invalidate a continuation. The order of saved events
+            // doesn't tell a new client which update we accepted here.
+            let mut usage_replay = None;
+            let mut repeatable = false;
+            if let Some(published) = &info {
+                // A stale emitter can announce a different count from the one
+                // saved for replay. Don't repeat the saved count on a price
+                // change until a current writer finishes enqueuing its event.
+                // Cancellation leaves the refresh disabled.
+                state.defer_linked_cost = true;
+                let id = &turn_context.sub_id;
+                repeatable =
+                    state.last_started_turn_id.as_ref() == Some(id) && !id.trim().is_empty();
+                if repeatable {
+                    state.usage_replay =
+                        crate::api_cost::UsageReplay::Count(id.clone(), published.clone());
+                }
+                if state.session_configuration.history_mode == ThreadHistoryMode::Paginated {
+                    usage_replay = Some(Box::new(codex_history::UsageReplayTarget {
+                        thread_id: self.thread_id,
+                        turn_id: repeatable.then(|| id.clone()),
+                    }));
+                }
+            }
             // A discarded response can cost as much as the last sample. Save
             // the measured prefix with the count before another sample moves
             // the boundary.
             let metadata = info.as_ref().map(|_| RolloutEventMetadata {
                 usage_through_sequence: state.history.usage_through_sequence(),
+                usage_replay,
                 ..Default::default()
             });
             (
                 EventMsg::TokenCount(TokenCountEvent { info, rate_limits }),
                 metadata,
+                cost,
+                repeatable,
             )
         };
         self.send_event_with_metadata(turn_context, event, metadata)
             .await;
+        if let Some(cost) = cost {
+            let _ = cost.announced.set(());
+        }
+        if repeatable {
+            self.state.lock().await.defer_linked_cost = false;
+        }
     }
 
     pub(crate) async fn mark_context_window_full(&self, step: &StepContext) {

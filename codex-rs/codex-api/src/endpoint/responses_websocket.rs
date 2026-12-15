@@ -18,7 +18,7 @@ use crate::rate_limits::parse_rate_limit_event;
 use crate::responses_headers::json_headers_to_http_headers;
 use crate::safety_buffering::treatment_from_headers;
 use crate::sse::ResponsesStreamEvent;
-use crate::sse::process_responses_event;
+use crate::sse::responses::receipts::ReceiptPublisher;
 use crate::telemetry::WebsocketTelemetry;
 use bytes::Bytes;
 use codex_client::TransportError;
@@ -83,6 +83,7 @@ struct WsStream {
 struct WsRequestText {
     text: Utf8Bytes,
     private: bool,
+    dispatched: Option<oneshot::Sender<()>>,
 }
 
 struct WsCommand {
@@ -261,7 +262,12 @@ where
         error
     }
 
-    async fn send_frames(&mut self, text: Utf8Bytes, deadline: Instant) -> WsSendOutcome {
+    async fn send_frames(
+        &mut self,
+        text: Utf8Bytes,
+        deadline: Instant,
+        mut dispatched: Option<oneshot::Sender<()>>,
+    ) -> WsSendOutcome {
         // Limit how far we read ahead of the response consumer during a send.
         self.read_budget = Some(UPLOAD_READ_AHEAD_BYTES);
         let mut started = false;
@@ -274,7 +280,12 @@ where
                 if let Some(frame) = frame.take() {
                     // Even an I/O failure can follow a partially written frame header.
                     let result = socket.start_send_unpin(frame);
-                    started |= matches!(result, Ok(()) | Err(WsError::Io(_)));
+                    if matches!(result, Ok(()) | Err(WsError::Io(_))) {
+                        started = true;
+                        if let Some(tx) = dispatched.take() {
+                            let _ = tx.send(());
+                        }
+                    }
                     result?;
                 }
                 socket.poll_flush_unpin(cx)
@@ -312,7 +323,7 @@ where
                     break;
                 }
             };
-            let send = self.send_frames(request.text, deadline);
+            let send = self.send_frames(request.text, deadline, request.dispatched);
             // Tungstenite traces frame payloads from inside this future.
             let outcome = if request.private {
                 send.with_subscriber(tracing::Dispatch::none()).await
@@ -531,18 +542,38 @@ impl ResponsesWebsocketConnection {
     }
 
     /// Gives the observer the serialized request before private tool results are attached.
-    #[instrument(
-        name = "responses_websocket.stream_request",
-        level = "info",
-        skip_all,
-        fields(transport = "responses_websocket", api.path = "/responses")
-    )]
     pub async fn stream_request_with_observer(
         &self,
         request: ResponsesWsRequest<'_>,
         connection_reused: bool,
         turn_state: Option<Arc<OnceLock<String>>>,
         on_encoded: impl FnOnce(&bytes::Bytes),
+    ) -> Result<ResponseStream, ApiError> {
+        self.stream_request_with_observer_and_telemetry(
+            request,
+            connection_reused,
+            turn_state,
+            on_encoded,
+            None,
+        )
+        .await
+    }
+
+    /// Signal when a create request can reach the socket. A dropped sender
+    /// means the socket didn't accept any part of it.
+    #[instrument(
+        name = "responses_websocket.stream_request",
+        level = "info",
+        skip_all,
+        fields(transport = "responses_websocket", api.path = "/responses")
+    )]
+    pub async fn stream_request_with_observer_and_telemetry(
+        &self,
+        request: ResponsesWsRequest<'_>,
+        connection_reused: bool,
+        turn_state: Option<Arc<OnceLock<String>>>,
+        on_encoded: impl FnOnce(&bytes::Bytes),
+        dispatched: Option<oneshot::Sender<()>>,
     ) -> Result<ResponseStream, ApiError> {
         let (tx_event, rx_event) =
             mpsc::channel::<std::result::Result<ResponseEvent, ApiError>>(1600);
@@ -584,9 +615,11 @@ impl ResponsesWebsocketConnection {
         let private = enriched.is_some();
         let request_text = WsRequestText {
             private,
+            dispatched,
             text: enriched.map(Utf8Bytes::from).unwrap_or(request_text),
         };
 
+        let (publisher, meter) = ReceiptPublisher::new(server_model.clone());
         let current_span = Span::current();
         tokio::spawn(
             #[expect(
@@ -661,6 +694,7 @@ impl ResponsesWebsocketConnection {
                         &timing_log_context,
                         interrupt.clone(),
                         &mut completion,
+                        &publisher,
                     );
                     tokio::pin!(response);
 
@@ -711,6 +745,7 @@ impl ResponsesWebsocketConnection {
         );
 
         Ok(ResponseStream {
+            meter,
             rx_event,
             upstream_request_id: None,
             routing_affinity: self.routing_affinity.clone(),
@@ -1096,6 +1131,7 @@ async fn run_websocket_response_stream(
     timing_log_context: &ResponsesWebsocketTimingLogContext,
     interrupt: impl Future<Output = ResponseInterrupt> + Clone + Unpin,
     completion: &mut Option<ResponseEvent>,
+    publisher: &ReceiptPublisher,
 ) -> Result<(), ApiError> {
     let mut last_server_model: Option<String> = None;
     let mut safety_buffering_treatment = SafetyBufferingTreatment::default();
@@ -1136,6 +1172,7 @@ async fn run_websocket_response_stream(
                         "mode": "discard_partial_items",
                     }).to_string().into(),
                     private: false,
+                    dispatched: None,
                 };
                 let mut send = ws_stream.queue_request(command, idle_timeout).await?;
                 send_outcome = WsSendOutcome::receive(&mut send).await?;
@@ -1265,7 +1302,9 @@ async fn run_websocket_response_stream(
                 }
                 let model = event.response_model();
                 // Preserve terminal usage before any accompanying notification can block.
-                let event = match process_responses_event(event) {
+                let event = match publisher
+                    .decode(event, model.as_deref().or(last_server_model.as_deref()))
+                {
                     Ok(Some(mut event)) => {
                         if let ResponseEvent::Completed {
                             response_id,
@@ -1274,7 +1313,7 @@ async fn run_websocket_response_stream(
                         } = &mut event
                         {
                             *engine_timing = engine_timing_tracker.take_for_response(response_id);
-                            *completion = Some(event);
+                            completion.get_or_insert(event);
                             Ok(None)
                         } else {
                             Ok(Some(event))

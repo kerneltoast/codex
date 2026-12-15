@@ -7,6 +7,7 @@
 //! `rate_limits` is the main integration point for status-line usage-limit items: it converts raw
 //! window snapshots into local-time labels and classifies data as available, stale, or missing.
 mod account;
+mod api_cost;
 mod card;
 mod format;
 mod helpers;
@@ -15,6 +16,9 @@ pub(crate) mod remote_connection;
 mod thread_usage;
 
 pub(crate) use account::StatusAccountDisplay;
+pub(crate) use api_cost::cost_report;
+pub(crate) use api_cost::format_api_token_cost;
+pub(crate) use api_cost::format_api_token_cost_detail;
 pub(crate) use card::StatusReport;
 #[cfg(test)]
 pub(crate) use card::new_status_output;

@@ -135,6 +135,9 @@ pub(crate) enum StatusLineItem {
     /// Estimated dollar cost attributed directly to the current enterprise thread.
     EstimatedThreadCost,
 
+    /// Locally estimated API token cost for this thread, with partial coverage marked
+    ApiTokenCost,
+
     /// Full thread UUID.
     #[strum(to_string = "thread-id", serialize = "session-id")]
     SessionId,
@@ -224,6 +227,9 @@ impl StatusLineItem {
             StatusLineItem::EstimatedThreadCost => {
                 "Estimated current-thread cost in USD (Enterprise workspaces only; omitted when unavailable)"
             }
+            StatusLineItem::ApiTokenCost => {
+                "Estimated API token cost including known linked threads, not key spend or tool fees"
+            }
             StatusLineItem::SessionId => "Current thread identifier (omitted until thread starts)",
             StatusLineItem::FastMode => "Effective processing tier for the current model",
             StatusLineItem::Daybreak => "Whether Daybreak is enabled for this thread",
@@ -268,6 +274,7 @@ impl StatusLineItem {
             StatusLineItem::TotalOutputTokens => StatusSurfacePreviewItem::TotalOutputTokens,
             StatusLineItem::ThreadCredits => StatusSurfacePreviewItem::ThreadCredits,
             StatusLineItem::EstimatedThreadCost => StatusSurfacePreviewItem::EstimatedThreadCost,
+            StatusLineItem::ApiTokenCost => StatusSurfacePreviewItem::ApiTokenCost,
             StatusLineItem::SessionId => StatusSurfacePreviewItem::SessionId,
             StatusLineItem::FastMode => StatusSurfacePreviewItem::FastMode,
             StatusLineItem::Daybreak => StatusSurfacePreviewItem::Daybreak,

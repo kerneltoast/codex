@@ -95,10 +95,26 @@ impl ChatWidget {
                     );
                 }
             }
+            ServerNotification::ThreadReverted(notification) => {
+                // A different subscriber can also edit this thread
+                if self
+                    .thread_id()
+                    .is_some_and(|id| id.to_string() == notification.thread_id)
+                {
+                    self.clear_transcript_usage();
+                    self.refresh_status_surfaces();
+                }
+            }
             ServerNotification::ThreadTokenUsageUpdated(notification) => {
-                self.set_token_info(Some(token_usage_info_from_app_server(
-                    notification.token_usage,
-                )));
+                self.api_token_cost = notification.token_usage.api_cost.clone();
+                self.api_cost_tree = notification.token_usage.api_cost_tree.clone();
+                if notification.token_usage.has_token_counts() {
+                    self.set_token_info(Some(token_usage_info_from_app_server(
+                        notification.token_usage,
+                    )));
+                } else if self.token_info.is_none() {
+                    self.set_token_info(None);
+                }
             }
             ServerNotification::ThreadNameUpdated(notification) => {
                 match ThreadId::from_string(&notification.thread_id) {
@@ -474,7 +490,6 @@ impl ChatWidget {
             | ServerNotification::ThreadStarted(_)
             | ServerNotification::ThreadReadStateChanged(_)
             | ServerNotification::ThreadSectionChanged(_)
-            | ServerNotification::ThreadReverted(_)
             | ServerNotification::ThreadQueueChanged(_)
             | ServerNotification::ThreadPredictionUpdated(_)
             | ServerNotification::ThreadArchived(_)

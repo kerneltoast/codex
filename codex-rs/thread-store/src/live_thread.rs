@@ -484,6 +484,15 @@ impl LiveThread {
             .await
     }
 
+    pub async fn load_compacted_api_usage(
+        &self,
+        query: crate::CompactedApiQuery,
+    ) -> ThreadStoreResult<crate::CompactedApiUsage> {
+        self.thread_store
+            .load_compacted_api_usage(self.thread_id, query)
+            .await
+    }
+
     pub async fn read_thread(
         &self,
         include_archived: bool,

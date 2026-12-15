@@ -90,6 +90,8 @@ pub(super) enum RolloutItemWire<'a> {
         payload: RolloutEventPayload<'a>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         usage_through_sequence: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage_replay: Option<Cow<'a, super::UsageReplayTarget>>,
     },
     RealtimeItem {
         payload: Cow<'a, RealtimeItem>,
@@ -391,6 +393,10 @@ impl<'a> From<&'a RolloutItem> for RolloutItemWire<'a> {
             },
             RolloutItem::EventMsg { event, metadata } => Self::EventMsg {
                 usage_through_sequence: metadata.as_ref().and_then(|m| m.usage_through_sequence),
+                usage_replay: metadata
+                    .as_ref()
+                    .and_then(|m| m.usage_replay.as_deref())
+                    .map(Cow::Borrowed),
                 payload: RolloutEventPayload {
                     event: Cow::Borrowed(event),
                     rejected_audio_file_ids: Cow::Borrowed(
@@ -490,12 +496,15 @@ impl From<RolloutItemWire<'_>> for RolloutItem {
             RolloutItemWire::EventMsg {
                 payload,
                 usage_through_sequence,
+                usage_replay,
             } => Self::EventMsg {
                 event: payload.event.into_owned(),
                 metadata: (usage_through_sequence.is_some()
+                    || usage_replay.is_some()
                     || !payload.rejected_audio_file_ids.is_empty())
                 .then(|| RolloutEventMetadata {
                     usage_through_sequence,
+                    usage_replay: usage_replay.map(|target| Box::new(target.into_owned())),
                     rejected_audio_file_ids: payload.rejected_audio_file_ids.into_owned(),
                 }),
             },

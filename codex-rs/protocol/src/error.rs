@@ -127,6 +127,7 @@ pub struct ResponseIncompleteError {
     pub reason: String,
     pub response_id: Option<String>,
     pub token_usage: Option<TokenUsage>,
+    pub usage_metadata: Option<crate::ResponseUsageMetadata>,
 }
 
 /// The semantic category and diagnostic payload for a [`CodexErr`].

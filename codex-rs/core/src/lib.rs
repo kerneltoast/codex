@@ -5,6 +5,7 @@
 // the TUI or the tracing stack).
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 
+mod api_cost;
 mod apply_patch;
 mod apps;
 mod client;
@@ -67,6 +68,7 @@ pub use codex_thread::GuardianRootMessage;
 pub use codex_thread::GuardianRootSnapshot;
 pub use codex_thread::ThreadConfigSnapshot;
 pub use codex_thread::ThreadEnvironmentView;
+pub use codex_thread::ThreadUsageSnapshot;
 pub use codex_thread::ThreadViewSettings;
 pub use codex_thread::TurnAdmissionState;
 pub use guardian::GuardianInferenceContext;

@@ -1080,6 +1080,23 @@ impl Session {
             }
             InitialHistory::New | InitialHistory::Cleared | InitialHistory::Forked(_) => None,
         };
+        // An ordinary fork shares history, not charges
+        let source = resumed_meta
+            .map(|meta| &meta.source)
+            .unwrap_or(&session_configuration.session_source);
+        let cost_parent =
+            if attached_thread || resumed_meta.is_some_and(|meta| meta.attached_thread) {
+                forked_from_id
+                    .or_else(|| resumed_meta.and_then(|meta| meta.forked_from_id))
+                    .map(|id| (id, codex_thread_store::LinkedThreadKind::Attached))
+            } else if codex_state::is_guardian_review_source(source) {
+                parent_thread_id.map(|id| (id, codex_thread_store::LinkedThreadKind::Review))
+            } else {
+                source
+                    .parent_thread_id()
+                    .filter(|id| parent_thread_id.is_none_or(|parent| parent == *id))
+                    .map(|id| (id, codex_thread_store::LinkedThreadKind::Subagent))
+            };
         let required_resume_session_id = thread_extension_init
             .remove::<RequiredResumeSessionId>()
             .map(|required| required.0);
@@ -2432,6 +2449,7 @@ impl Session {
 
             // record_initial_history can emit events. We record only after the SessionConfiguredEvent is emitted.
             Box::pin(sess.record_initial_history(initial_history)).await;
+            Box::pin(sess.register_api_costs(cost_parent)).await;
             Box::pin(sess.record_inherited_items(inherited_items)).await?;
             if restore_child_window {
                 sess.state.lock().await.restore_auto_compact_window(

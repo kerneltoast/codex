@@ -25,34 +25,75 @@ use codex_rollout::RolloutItem;
 use crate::outgoing_message::ConnectionId;
 use crate::outgoing_message::OutgoingMessageSender;
 
-/// Sends a restored token usage update to the connection that attached to a thread.
-///
-/// This is lifecycle replay rather than a model event: the rollout already contains
-/// the original `TokenCount`, and emitting through `send_event` here would duplicate
-/// persisted usage records. Keeping replay connection-scoped also avoids
-/// surprising other subscribers with a historical usage update while they may be
-/// rendering live turn events.
-pub(super) async fn send_thread_token_usage_update_to_connection(
+// Cold resume and revert publish usage outside the listener. If a child
+// finishes during replay, a live update can reach a subscriber first. Order the
+// price read and all its enqueues together so the older price can't land last.
+// Don't hold the manager's cost index lock while waiting for the outgoing
+// queue.
+#[derive(Default)]
+struct UsageDelivery(Arc<tokio::sync::Mutex<()>>);
+
+pub(crate) async fn lock_usage_delivery(thread: &CodexThread) -> tokio::sync::OwnedMutexGuard<()> {
+    let delivery = thread
+        .thread_extension_data()
+        .get_or_init(UsageDelivery::default);
+    Arc::clone(&delivery.0).lock_owned().await
+}
+
+/// Send the recovered snapshot to the new connection on attach, or to every
+/// subscriber after a revert replaces the thread for all of them. Going through
+/// the event path would save a duplicate count to disk.
+pub(super) async fn send_restored_token_usage(
     outgoing: &Arc<OutgoingMessageSender>,
-    connection_id: ConnectionId,
+    connections: &[ConnectionId],
     thread_id: ThreadId,
     conversation: &CodexThread,
-    token_usage_turn_id: String,
+    token_usage_turn_id: Option<String>,
 ) {
-    if token_usage_turn_id.is_empty() {
+    if connections.is_empty() {
         return;
     }
-    let Some(info) = conversation.token_usage_info().await else {
+    let delivery = lock_usage_delivery(conversation).await;
+    let Some(snapshot) = conversation.usage_for_replay(token_usage_turn_id).await else {
+        return;
+    };
+    send_snapshot(
+        outgoing,
+        connections,
+        thread_id,
+        conversation,
+        snapshot,
+        delivery,
+    )
+    .await;
+}
+
+pub(super) async fn send_snapshot(
+    outgoing: &Arc<OutgoingMessageSender>,
+    connections: &[ConnectionId],
+    thread_id: ThreadId,
+    conversation: &CodexThread,
+    snapshot: codex_core::ThreadUsageSnapshot,
+    _delivery: tokio::sync::OwnedMutexGuard<()>,
+) {
+    // An empty destination list would broadcast to unrelated clients
+    if connections.is_empty() {
+        return;
+    }
+    let tree = conversation.api_cost_tree(snapshot.api_cost.clone());
+    let Some(token_usage) =
+        ThreadTokenUsage::with_api_cost_tree(snapshot.info, snapshot.api_cost, tree)
+    else {
         return;
     };
     let notification = ThreadTokenUsageUpdatedNotification {
         thread_id: thread_id.to_string(),
-        turn_id: token_usage_turn_id,
-        token_usage: ThreadTokenUsage::from(info),
+        turn_id: snapshot.turn_id,
+        token_usage,
     };
     outgoing
         .send_server_notification_to_connections(
-            &[connection_id],
+            connections,
             ServerNotification::ThreadTokenUsageUpdated(notification),
         )
         .await;

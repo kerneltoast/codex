@@ -3667,6 +3667,7 @@ async fn try_run_sampling_request(
             Ok(event) => event,
             Err(err) => {
                 if let CodexErrorDetails::ResponseIncomplete(incomplete) = err.details() {
+                    should_emit_token_count |= hook_output.api_owned;
                     sess.record_incomplete_response_usage(
                         &turn_context,
                         Some(&step_context.settings),
@@ -3674,7 +3675,11 @@ async fn try_run_sampling_request(
                         hook_output,
                     )
                     .await;
-                    should_emit_token_count |= incomplete.token_usage.is_some();
+                    should_emit_token_count |= incomplete.token_usage.is_some()
+                        || incomplete
+                            .usage_metadata
+                            .as_ref()
+                            .is_some_and(|metadata| metadata.api_cost.is_some());
                 }
                 if *draining_for_mailbox
                     && (matches!(err.details(), CodexErrorDetails::Stream(_))
@@ -4102,6 +4107,7 @@ async fn try_run_sampling_request(
                     &response_id,
                     token_usage.as_ref(),
                     usage_metadata.as_ref(),
+                    hook_output.api_owned,
                 )
                 .await;
                 let mut hook_output = hook_output;

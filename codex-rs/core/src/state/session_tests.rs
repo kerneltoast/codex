@@ -24,6 +24,7 @@ async fn record_token_usage_continues_restored_totals() {
     turn.turn_metadata_state
         .set_root_turn_id("root-turn".to_string());
     restored.latest_token_usage_record = Some(TokenUsageRecord {
+        api_cost: None,
         thread_id,
         turn_id: turn.sub_id.clone(),
         session_id,
@@ -47,10 +48,12 @@ async fn record_token_usage_continues_restored_totals() {
         "response-d".to_string(),
         /*sampling_model*/ None,
         &usage(20),
+        None,
     );
     assert_eq!(
         after_resume,
         TokenUsageRecord {
+            api_cost: None,
             thread_id,
             turn_id: turn.sub_id.clone(),
             session_id,

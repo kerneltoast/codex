@@ -509,10 +509,11 @@ async fn temporary_recap_threads_disable_memories_and_remote_mcp_servers() -> Re
     )
     .await?;
     let thread_id = ThreadId::from_string(&response.thread.id)?;
-    let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
-    app.threads
-        .temporary_structured_requests
-        .insert(thread_id, (TemporaryThreadKind::Recap, sender));
+    let _receiver = app.register_temporary_request(
+        app_server.backend_id().thread(thread_id),
+        thread_id,
+        TemporaryThreadKind::Recap,
+    );
     // Even if a hidden thread reaches visible routing, it must not prompt.
     app.bind_task_root(thread_id);
     app.bind_thread_view(Some(thread_id));
@@ -535,10 +536,11 @@ async fn temporary_recap_threads_disable_memories_and_remote_mcp_servers() -> Re
     // A managed policy can also cause an ephemeral title to ask for input.
     // Its request stays unanswered and never enters the visible chat.
     let title_id = ThreadId::new();
-    let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
-    app.threads
-        .temporary_structured_requests
-        .insert(title_id, (TemporaryThreadKind::Title, sender));
+    let _receiver = app.register_temporary_request(
+        app_server.backend_id().thread(thread_id),
+        title_id,
+        TemporaryThreadKind::Title,
+    );
     let question = request_user_input_request(title_id, "title-turn", "question");
     app.handle_app_server_event(
         &app_server,

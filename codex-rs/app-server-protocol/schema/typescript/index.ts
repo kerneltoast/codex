@@ -3,6 +3,13 @@
 export type { AbsolutePathBuf } from "./AbsolutePathBuf";
 export type { AgentMessageInputContent } from "./AgentMessageInputContent";
 export type { AgentPath } from "./AgentPath";
+export type { ApiCostTree } from "./ApiCostTree";
+export type { ApiLinkedCost } from "./ApiLinkedCost";
+export type { ApiModelCost } from "./ApiModelCost";
+export type { ApiResponseCost } from "./ApiResponseCost";
+export type { ApiSubscriptionCost } from "./ApiSubscriptionCost";
+export type { ApiTokenCost } from "./ApiTokenCost";
+export type { ApiTokenCostBreakdown } from "./ApiTokenCostBreakdown";
 export type { ApplyPatchApprovalParams } from "./ApplyPatchApprovalParams";
 export type { ApplyPatchApprovalResponse } from "./ApplyPatchApprovalResponse";
 export type { AuthMode } from "./AuthMode";

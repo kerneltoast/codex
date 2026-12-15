@@ -15,6 +15,7 @@ use codex_app_server_protocol::ThreadItemPayload;
 
 impl App {
     pub(super) fn disconnect_backend(&mut self, owner: BackendId) {
+        self.finish_backend_helpers(owner);
         self.backend_registry.disconnect(owner);
         self.agents_overview
             .pending_pin_change
@@ -65,11 +66,11 @@ impl App {
             .lock()
             .await
             .push_notification_ref(notification);
-        if matches!(
+        if matches!(notification, ServerNotification::ThreadReverted(_)) {
+            self.invalidate_reverted_view(key);
+        } else if matches!(
             notification,
-            ServerNotification::ThreadClosed(_)
-                | ServerNotification::ThreadReverted(_)
-                | ServerNotification::ThreadSettingsUpdated(_)
+            ServerNotification::ThreadClosed(_) | ServerNotification::ThreadSettingsUpdated(_)
         ) {
             self.note_thread_stream_gap(key);
         }
@@ -179,14 +180,11 @@ impl App {
                     self.repaint_agents_overview();
                 }
                 if self.backend_registry.owner(thread_id) == Some(event.backend_id)
-                    && let Some((_, sender)) =
-                        self.threads.temporary_structured_requests.get(&thread_id)
-                    && matches!(
+                    && self.route_temporary_notification(
+                        event.backend_id.thread(thread_id),
                         notification,
-                        ServerNotification::ItemCompleted(_) | ServerNotification::TurnCompleted(_)
                     )
                 {
-                    let _ = sender.send(notification.clone());
                     return;
                 }
                 let key = event.backend_id.thread(thread_id);

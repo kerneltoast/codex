@@ -32,7 +32,6 @@ use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
 use std::time::Duration;
-use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 pub(super) const THREAD_TITLE_MAX_CHARS: usize = 36;
@@ -264,12 +263,12 @@ impl App {
             });
             return;
         }
-        let (sender, receiver) = mpsc::unbounded_channel();
-        self.threads
-            .temporary_structured_requests
-            .insert(temporary_thread_id, (TemporaryThreadKind::Title, sender));
-
         let backend_id = app_server.backend_id();
+        let receiver = self.register_temporary_request(
+            backend_id.thread(thread_id),
+            temporary_thread_id,
+            TemporaryThreadKind::Title,
+        );
         let event_sender = self.backend_completion_sender(backend_id);
         tokio::spawn(async move {
             let result = run_temporary_structured_turn(

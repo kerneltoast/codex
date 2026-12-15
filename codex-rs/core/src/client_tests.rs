@@ -2336,6 +2336,7 @@ async fn incomplete_response_traces_attempted_call_without_streaming_it() -> any
         let attempt = started_inference_attempt(&temp)?;
         let api_stream = futures::stream::iter([Err(codex_api::ApiError::ResponseIncomplete(
             Box::new(codex_protocol::error::ResponseIncompleteError {
+                usage_metadata: None,
                 reason: "invalid_recipient".to_string(),
                 response_id: Some("response".to_string()),
                 token_usage: None,
@@ -3503,7 +3504,9 @@ async fn intercepted_output_reaches_trace_and_websocket_bookkeeping() -> anyhow:
     let (last_response_tx, last_response_rx) = tokio::sync::oneshot::channel();
     let mut stream = super::OpenedModelResponse {
         wait_for_output: false,
+        tracking: Default::default(),
         stream: codex_api::ResponseStream {
+            meter: Default::default(),
             routing_affinity: None,
             rx_event,
             upstream_request_id: None,

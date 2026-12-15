@@ -135,6 +135,13 @@ impl From<&TurnEnvironmentSelection> for ThreadEnvironmentView {
     }
 }
 
+/// One connection's usage replay, not a new model event
+pub struct ThreadUsageSnapshot {
+    pub turn_id: String,
+    pub info: Option<TokenUsageInfo>,
+    pub api_cost: Option<codex_protocol::ApiTokenCost>,
+}
+
 #[derive(Clone, Debug)]
 pub struct ThreadConfigSnapshot {
     /// Trusted host country inherited by future turns.
@@ -1254,6 +1261,40 @@ impl CodexThread {
     /// `thread/tokenUsage/updated` payload incomplete.
     pub async fn token_usage_info(&self) -> Option<TokenUsageInfo> {
         self.session.token_usage_info().await
+    }
+
+    /// Read the turn ID, count, and price under the same session lock
+    pub async fn usage_for_replay(
+        &self,
+        count_turn_id: Option<String>,
+    ) -> Option<ThreadUsageSnapshot> {
+        self.session.usage_for_replay(count_turn_id).await
+    }
+
+    /// Own-thread API token estimates, restored from durable per-response records
+    pub async fn api_token_cost(&self) -> Option<codex_protocol::ApiTokenCost> {
+        self.session.api_token_cost().await
+    }
+
+    /// Related receipts are never folded back into this thread's own ledger
+    pub fn api_cost_tree(
+        &self,
+        own: Option<codex_protocol::ApiTokenCost>,
+    ) -> Option<codex_protocol::ApiCostTree> {
+        let manager = self.session.services.local_agent_runtime.upgrade().ok()?;
+        manager.api_costs.total(self.session.thread_id, own)
+    }
+
+    /// Coalesce related receipts while the client is busy handling events
+    pub fn linked_cost_updates(&self) -> tokio::sync::watch::Receiver<()> {
+        self.thread_extension_data()
+            .get_or_init(crate::api_cost::linked::CostWatch::default)
+            .0
+            .subscribe()
+    }
+
+    pub async fn linked_cost_update(&self) -> Option<ThreadUsageSnapshot> {
+        self.session.linked_cost_update().await
     }
 
     /// Records a context fragment without creating a new user turn boundary.

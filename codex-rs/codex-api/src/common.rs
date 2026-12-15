@@ -573,6 +573,7 @@ pub enum ResponseInterrupt {
 }
 
 pub struct ResponseStream {
+    pub meter: crate::ResponseMeter,
     /// Routing pin from the connection that produced these responses. Never model metadata.
     pub routing_affinity: Option<codex_http_client::ChatGptRoutingAffinity>,
     pub rx_event: mpsc::Receiver<Result<ResponseEvent, ApiError>>,

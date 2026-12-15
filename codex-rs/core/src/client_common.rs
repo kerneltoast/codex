@@ -149,6 +149,9 @@ pub(crate) enum ChargePosting {
 pub(crate) struct SamplingCharge {
     pub(crate) hooks: codex_hooks::ModelRequestHookOutcome,
     pub(crate) posting: ChargePosting,
+    // Interceptors may replace even the response ID. Only the producer knows
+    // whether it owns accounting for this provider request.
+    pub(crate) api_owned: bool,
 }
 
 /// Core consumes a terminal event and its hook output together. Other readers

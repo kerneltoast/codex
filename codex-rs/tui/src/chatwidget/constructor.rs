@@ -231,6 +231,9 @@ impl ChatWidget {
             #[cfg(any(target_os = "windows", test))]
             windows_sandbox_elevated_setup_complete: false,
             token_info: None,
+            api_token_cost: None,
+            api_cost_tree: None,
+            temporary_api_cost: None,
             token_usage_pending: false,
             rate_limit_snapshots_by_limit_id: BTreeMap::new(),
             provider_usage_unavailable_for: None,

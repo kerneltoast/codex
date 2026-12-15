@@ -1,6 +1,87 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "definitions": {
+    "ApiResponseCost": {
+      "description": "Pricing identity captured for one request; switching models cannot reprice it",
+      "properties": {
+        "compaction": {
+          "type": "boolean"
+        },
+        "cost": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ApiTokenCostBreakdown"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "model": {
+          "type": "string"
+        },
+        "pro": {
+          "type": "boolean"
+        },
+        "rateDate": {
+          "type": "string"
+        },
+        "serviceTier": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "subscription": {
+          "description": "This is a standard API equivalent, not an API charge",
+          "type": "boolean"
+        },
+        "unavailableReason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "model",
+        "pro",
+        "rateDate"
+      ],
+      "type": "object"
+    },
+    "ApiTokenCostBreakdown": {
+      "description": "Integer nanodollars retain sub-cent charges until the UI formats the total",
+      "properties": {
+        "cacheWriteUsdNanos": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "cachedInputUsdNanos": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "inputUsdNanos": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "outputUsdNanos": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "cacheWriteUsdNanos",
+        "cachedInputUsdNanos",
+        "inputUsdNanos",
+        "outputUsdNanos"
+      ],
+      "type": "object"
+    },
     "ResponseUsageMetadata": {
       "description": "Usage metadata reported for one upstream response.",
       "properties": {
@@ -10,7 +91,29 @@
             "null"
           ]
         },
-        "metadata": true
+        "apiCost": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ApiResponseCost"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "metadata": true,
+        "responseModel": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "serviceTier": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
       },
       "type": "object"
     },

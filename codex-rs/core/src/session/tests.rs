@@ -3358,6 +3358,7 @@ async fn record_initial_history_seeds_token_info_from_rollout() {
 fn latest_token_usage_record_stops_at_compaction_checkpoint() {
     let thread_id = ThreadId::new();
     let checkpoint_record = TokenUsageRecord {
+        api_cost: None,
         thread_id,
         turn_id: "turn-1".to_string(),
         session_id: SessionId::from(thread_id),
@@ -4042,6 +4043,7 @@ async fn start_new_context_window_persists_checkpoint_state(clear_tools: bool) {
     };
     let thread_id = ThreadId::new();
     let token_usage_record = TokenUsageRecord {
+        api_cost: None,
         thread_id,
         turn_id: "turn-1".to_string(),
         session_id: SessionId::from(thread_id),
@@ -6193,6 +6195,7 @@ async fn compaction_persists_resume_metadata_and_companion_records() {
     )
     .spawn_environment_ids = Some(Vec::new());
     let expected = CompactionResumeMetadata {
+        api_usage: None,
         spawn_environment_grant: Some(codex_history::SpawnEnvironmentGrant {
             thread_id: session.thread_id(),
             environment_ids: Vec::new(),

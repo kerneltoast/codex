@@ -2,6 +2,7 @@ use codex_protocol::ThreadId;
 use codex_protocol::protocol::GitInfo;
 use codex_protocol::protocol::SessionMeta;
 use codex_protocol::protocol::ThreadHistoryMode;
+use codex_protocol::protocol::TokenUsageRecord;
 use codex_protocol::realtime::RealtimeItem;
 use codex_rollout::ResponseItemEnvelope;
 use codex_rollout::RolloutItem;
@@ -192,6 +193,43 @@ impl PendingDaybreakPreference {
     pub fn resolve(&self, stored: Option<bool>) -> Option<bool> {
         stored.or(self.0)
     }
+}
+
+/// Usage evidence omitted by paginated history
+#[derive(Clone)]
+pub enum CompactedApiQuery {
+    /// Reconcile missing prices against every owned receipt
+    Pricing,
+    /// Check turn boundaries and recover model groups within the scan limit
+    Resume,
+}
+
+pub struct CompactedApiUsage {
+    pub records: Vec<TokenUsageRecord>,
+    pub unfinished_turn: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkedThreadKind {
+    Subagent,
+    Review,
+    Attached,
+}
+
+/// One related thread's own cumulative API receipt
+pub struct LinkedApiCost {
+    pub kind: LinkedThreadKind,
+    pub parent: ThreadId,
+    pub id: ThreadId,
+    pub cost: Option<codex_protocol::ApiTokenCost>,
+    pub incomplete: bool,
+}
+
+/// A failed lookup doesn't invalidate other threads' receipts
+#[derive(Default)]
+pub struct LinkedApiCosts {
+    pub threads: Vec<LinkedApiCost>,
+    pub incomplete: bool,
 }
 
 /// Storage-neutral thread persistence boundary.
@@ -467,6 +505,20 @@ pub trait ThreadStore: Any + Send + Sync {
         Box::pin(async {
             Err(ThreadStoreError::Unsupported {
                 operation: "load_latest_model_context",
+            })
+        })
+    }
+
+    /// Return older receipts and check their turn boundaries against the
+    /// visible suffix without bringing discarded input back into context.
+    fn load_compacted_api_usage(
+        &self,
+        _thread_id: ThreadId,
+        _query: CompactedApiQuery,
+    ) -> ThreadStoreFuture<'_, CompactedApiUsage> {
+        Box::pin(async {
+            Err(ThreadStoreError::Unsupported {
+                operation: "load_compacted_api_usage",
             })
         })
     }

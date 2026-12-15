@@ -49,6 +49,10 @@ impl AncestorReads {
         self.0.as_ref()?.cutoffs.get(path).map(|(end, _)| *end)
     }
 
+    pub(in crate::local) fn owner(&self, path: &Path) -> Option<ThreadId> {
+        self.0.as_ref()?.cutoffs.get(path).map(|(_, owner)| *owner)
+    }
+
     pub(in crate::local) fn tracks(&self, path: &Path) -> bool {
         self.cutoff(path).is_some()
     }

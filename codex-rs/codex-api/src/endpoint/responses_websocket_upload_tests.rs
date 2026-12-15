@@ -2,6 +2,7 @@
 //! Verify heartbeat delivery and peer responses on backpressured WebSockets.
 
 use super::FRAGMENT_SIZE;
+use super::ReceiptPublisher;
 use super::ResponsesWebsocketTimingLogContext;
 use super::UPLOAD_READ_AHEAD_BYTES;
 use super::WsPump;
@@ -118,6 +119,7 @@ async fn upload_with_interrupt(
         WsRequestText {
             text: large_request_text(),
             private: false,
+            dispatched: None,
         },
         TIMEOUT,
         telemetry,
@@ -125,6 +127,7 @@ async fn upload_with_interrupt(
         &ResponsesWebsocketTimingLogContext::default(),
         interrupt,
         &mut completion,
+        &ReceiptPublisher::new(None).0,
     )
     .await;
     // The connection owner retires a failed socket and still delivers its saved completion.
@@ -184,7 +187,7 @@ async fn ready_messages_do_not_starve_a_pending_write() {
         let (tx, _rx) = mpsc::unbounded_channel();
 
         let result = WsPump::new(&mut socket, tx)
-            .send_frames("request".into(), Instant::now() + TIMEOUT)
+            .send_frames("request".into(), Instant::now() + TIMEOUT, None)
             .await;
         assert!(matches!(result, WsSendOutcome::Flushed));
         assert!(
@@ -206,7 +209,7 @@ async fn backpressured_upload_bounds_read_ahead_across_frames() {
 
     // Reads are always ready while the small transport requires many polls per outgoing frame.
     let mut pump = WsPump::new(&mut socket, tx);
-    let send = pump.send_frames(large_request_text(), Instant::now() + TIMEOUT);
+    let send = pump.send_frames(large_request_text(), Instant::now() + TIMEOUT, None);
     let (result, received) =
         tokio::time::timeout(TIMEOUT, async { tokio::join!(send, peer.next()) })
             .await
@@ -301,12 +304,14 @@ async fn websocket_completion_only_carries_one_matching_measurement() {
         let (tx, mut events) = mpsc::channel(8);
         let mut completion = None;
         let timing_log_context = ResponsesWebsocketTimingLogContext::default();
+        let (publisher, _meter) = ReceiptPublisher::new(None);
         let stream = run_websocket_response_stream(
             &mut client,
             tx,
             WsRequestText {
                 text: r#"{"type":"response.create"}"#.into(),
                 private: false,
+                dispatched: None,
             },
             TIMEOUT,
             /*telemetry*/ None,
@@ -314,6 +319,7 @@ async fn websocket_completion_only_carries_one_matching_measurement() {
             &timing_log_context,
             std::future::pending(),
             &mut completion,
+            &publisher,
         );
         let (result, ()) =
             tokio::time::timeout(TIMEOUT, async { tokio::join!(stream, serve_request) })
@@ -357,7 +363,7 @@ async fn size_close_before_first_frame_is_not_an_upload_rejection() {
     // The pump has dequeued a command and is about to write its first frame.
     assert!(matches!(
         WsPump::new(&mut socket, tx)
-            .send_frames("request".into(), Instant::now() + TIMEOUT)
+            .send_frames("request".into(), Instant::now() + TIMEOUT, None)
             .await,
         WsSendOutcome::NotStarted(_)
     ));

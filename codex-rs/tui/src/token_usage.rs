@@ -75,6 +75,15 @@ pub(crate) struct TokenUsageInfo {
     pub(crate) model_context_window: Option<i64>,
 }
 
+impl TokenUsageInfo {
+    // A discarded response can add cost without measuring the active input.
+    // Don't report an empty window on the strength of that update.
+    pub(crate) fn context_usage(&self) -> Option<&TokenUsage> {
+        (!self.last_token_usage.is_zero() || self.total_token_usage.is_zero())
+            .then_some(&self.last_token_usage)
+    }
+}
+
 impl fmt::Display for TokenUsage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(

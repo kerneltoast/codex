@@ -56,6 +56,7 @@ pub enum SlashCommand {
     Diff,
     Mention,
     Status,
+    Cost,
     Daemon,
     #[strum(to_string = "rc", serialize = "remote")]
     Rc,
@@ -125,6 +126,7 @@ impl SlashCommand {
             SlashCommand::Rc => "manage remote control for the local background server",
             SlashCommand::Warnings => "view retained warnings and diagnostic details",
             SlashCommand::Status => "show current session configuration and token usage",
+            SlashCommand::Cost => "show model costs, long context, and subagent usage",
             SlashCommand::Cd => "change the current working directory",
             SlashCommand::Pwd => "show the current working directory",
             SlashCommand::Usage => "view account usage or use a usage limit reset",
@@ -220,6 +222,7 @@ impl SlashCommand {
                 | SlashCommand::Diff
                 | SlashCommand::Mention
                 | SlashCommand::Status
+                | SlashCommand::Cost
                 | SlashCommand::Daemon
                 | SlashCommand::Rc
                 | SlashCommand::Warnings
@@ -257,6 +260,7 @@ impl SlashCommand {
                 | SlashCommand::Quit
                 | SlashCommand::Exit
                 | SlashCommand::Status
+                | SlashCommand::Cost
                 | SlashCommand::Rc
                 | SlashCommand::Warnings
                 | SlashCommand::DebugConfig
@@ -306,6 +310,7 @@ impl SlashCommand {
             | SlashCommand::Skills
             | SlashCommand::Hooks
             | SlashCommand::Status
+            | SlashCommand::Cost
             | SlashCommand::Daemon
             | SlashCommand::Rc
             | SlashCommand::Warnings

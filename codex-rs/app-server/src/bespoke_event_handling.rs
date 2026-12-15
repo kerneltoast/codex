@@ -1035,8 +1035,17 @@ pub(crate) async fn apply_bespoke_event_handling(
                 .await;
         }
         EventMsg::TokenCount(token_count_event) => {
-            handle_token_count_event(conversation_id, event_turn_id, token_count_event, &outgoing)
-                .await;
+            let _delivery = crate::request_processors::lock_usage_delivery(&conversation).await;
+            let own = conversation.api_token_cost().await;
+            handle_token_count_event(
+                conversation_id,
+                event_turn_id,
+                token_count_event,
+                conversation.api_cost_tree(own.clone()),
+                own,
+                &outgoing,
+            )
+            .await;
         }
         EventMsg::PermissionReplyError { message } => {
             // Only a still-active requesting turn has a summary to mark unread.
@@ -1681,10 +1690,12 @@ async fn handle_token_count_event(
     conversation_id: ThreadId,
     turn_id: String,
     token_count_event: TokenCountEvent,
+    tree: Option<codex_protocol::ApiCostTree>,
+    api_cost: Option<codex_protocol::ApiTokenCost>,
     outgoing: &ThreadScopedOutgoingMessageSender,
 ) {
     let TokenCountEvent { info, rate_limits } = token_count_event;
-    if let Some(token_usage) = info.map(ThreadTokenUsage::from) {
+    if let Some(token_usage) = ThreadTokenUsage::with_api_cost_tree(info, api_cost, tree) {
         let notification = ThreadTokenUsageUpdatedNotification {
             thread_id: conversation_id.to_string(),
             turn_id,
@@ -3894,6 +3905,8 @@ mod tests {
                 info: Some(info),
                 rate_limits: Some(rate_limits),
             },
+            None,
+            None,
             &outgoing,
         )
         .await;
@@ -3947,6 +3960,8 @@ mod tests {
                 info: None,
                 rate_limits: None,
             },
+            None,
+            None,
             &outgoing,
         )
         .await;

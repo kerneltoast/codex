@@ -16,30 +16,33 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use tokio::sync::mpsc;
 
+mod api_usage;
+
 const MAX_BUFFERED_EVENTS: usize = 65_535;
+
+type Settlement = (
+    Arc<crate::session::session::Session>,
+    Arc<crate::session::turn_context::TurnContext>,
+);
 
 #[derive(Default)]
 pub(super) struct ResponseDelivery {
+    api_usage: api_usage::ApiUsage,
     attempt: Option<SamplingAttempt>,
     held: Vec<ResponseEvent>,
     wait_for_output: bool,
     pub(super) settlement_started: Arc<AtomicBool>,
-    settlement: Option<(
-        Arc<crate::session::session::Session>,
-        Arc<crate::session::turn_context::TurnContext>,
-    )>,
+    settlement: Option<Settlement>,
 }
 
 impl ResponseDelivery {
     pub(super) fn new(
         attempt: &mut Option<SamplingAttempt>,
-        settlement: Option<(
-            Arc<crate::session::session::Session>,
-            Arc<crate::session::turn_context::TurnContext>,
-        )>,
+        settlement: Option<Settlement>,
         wait_for_output: bool,
     ) -> Self {
         Self {
+            api_usage: Default::default(),
             attempt: attempt.take(),
             held: Vec::new(),
             wait_for_output,
@@ -122,6 +125,7 @@ impl ResponseDelivery {
             event,
             hook_output: crate::client_common::SamplingCharge {
                 hooks: hook_output,
+                api_owned: self.owns_api_usage(),
                 ..Default::default()
             },
         };

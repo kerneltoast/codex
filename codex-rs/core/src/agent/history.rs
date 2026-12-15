@@ -99,6 +99,7 @@ fn sanitize_forked_rollout_item(
             if let Some(metadata) = &mut compacted.resume_metadata {
                 metadata.multi_agent_version = Some(version);
                 metadata.turn_attribution = None;
+                metadata.api_usage = None;
                 if !preserve_context_baselines {
                     metadata.previous_turn_settings = None;
                 }

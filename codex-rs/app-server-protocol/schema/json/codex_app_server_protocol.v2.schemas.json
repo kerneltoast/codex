@@ -832,6 +832,275 @@
         }
       ]
     },
+    "ApiCostTree": {
+      "description": "Display-only totals for a thread and its known related threads. Rollouts store only the owning thread's cost, not this combined value.",
+      "properties": {
+        "attached": {
+          "$ref": "#/definitions/ApiLinkedCost"
+        },
+        "reviews": {
+          "$ref": "#/definitions/ApiLinkedCost"
+        },
+        "subagents": {
+          "$ref": "#/definitions/ApiLinkedCost"
+        },
+        "total": {
+          "$ref": "#/definitions/ApiTokenCost"
+        }
+      },
+      "required": [
+        "attached",
+        "reviews",
+        "subagents",
+        "total"
+      ],
+      "type": "object"
+    },
+    "ApiLinkedCost": {
+      "description": "Costs incurred by one class of linked threads, excluding the viewed thread",
+      "properties": {
+        "equivalentUsdNanos": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "threads": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "usdNanos": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "equivalentUsdNanos",
+        "threads",
+        "usdNanos"
+      ],
+      "type": "object"
+    },
+    "ApiModelCost": {
+      "description": "The long-context figures include the full cost of those requests, not just the premium over short-context pricing.",
+      "properties": {
+        "compactionResponses": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "compactionUsdNanos": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "longContextResponses": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "longContextUsdNanos": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "model": {
+          "type": "string"
+        },
+        "responses": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "usdNanos": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "compactionResponses",
+        "compactionUsdNanos",
+        "longContextResponses",
+        "longContextUsdNanos",
+        "model",
+        "responses",
+        "usdNanos"
+      ],
+      "type": "object"
+    },
+    "ApiResponseCost": {
+      "description": "Pricing identity captured for one request; switching models cannot reprice it",
+      "properties": {
+        "compaction": {
+          "type": "boolean"
+        },
+        "cost": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ApiTokenCostBreakdown"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "model": {
+          "type": "string"
+        },
+        "pro": {
+          "type": "boolean"
+        },
+        "rateDate": {
+          "type": "string"
+        },
+        "serviceTier": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "subscription": {
+          "description": "This is a standard API equivalent, not an API charge",
+          "type": "boolean"
+        },
+        "unavailableReason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "model",
+        "pro",
+        "rateDate"
+      ],
+      "type": "object"
+    },
+    "ApiSubscriptionCost": {
+      "description": "What the reported subscription usage would cost at standard API rates. This never contributes to the API spend estimate.",
+      "properties": {
+        "models": {
+          "items": {
+            "$ref": "#/definitions/ApiModelCost"
+          },
+          "type": "array"
+        },
+        "priced": {
+          "$ref": "#/definitions/ApiTokenCostBreakdown"
+        },
+        "pricedResponses": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "unpricedResponses": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "models",
+        "priced",
+        "pricedResponses",
+        "unpricedResponses"
+      ],
+      "type": "object"
+    },
+    "ApiTokenCost": {
+      "description": "Cumulative costs belonging to this thread, excluding separately billed child threads",
+      "properties": {
+        "historyIncomplete": {
+          "description": "Older usage, missing response records, or a previous client may leave a gap",
+          "type": "boolean"
+        },
+        "models": {
+          "items": {
+            "$ref": "#/definitions/ApiModelCost"
+          },
+          "type": "array"
+        },
+        "priced": {
+          "$ref": "#/definitions/ApiTokenCostBreakdown"
+        },
+        "pricedResponses": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "rateDates": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "subscription": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ApiSubscriptionCost"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "unavailableReasons": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "unpricedResponses": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "historyIncomplete",
+        "priced",
+        "pricedResponses",
+        "unavailableReasons",
+        "unpricedResponses"
+      ],
+      "type": "object"
+    },
+    "ApiTokenCostBreakdown": {
+      "description": "Integer nanodollars retain sub-cent charges until the UI formats the total",
+      "properties": {
+        "cacheWriteUsdNanos": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "cachedInputUsdNanos": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "inputUsdNanos": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "outputUsdNanos": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "cacheWriteUsdNanos",
+        "cachedInputUsdNanos",
+        "inputUsdNanos",
+        "outputUsdNanos"
+      ],
+      "type": "object"
+    },
     "AppBranding": {
       "description": "EXPERIMENTAL - app metadata returned by app-list APIs.",
       "properties": {
@@ -17773,7 +18042,29 @@
             "null"
           ]
         },
-        "metadata": true
+        "apiCost": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ApiResponseCost"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "metadata": true,
+        "responseModel": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "serviceTier": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
       },
       "type": "object"
     },
@@ -26059,6 +26350,35 @@
     },
     "ThreadTokenUsage": {
       "properties": {
+        "apiCost": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ApiTokenCost"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Own-thread API token estimates; child threads have separate records"
+        },
+        "apiCostTree": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ApiCostTree"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Already includes apiCost. Don't add the two estimates."
+        },
+        "countsAvailable": {
+          "description": "Whether this price update includes token counts. If false, the required breakdowns contain zeros even though usage wasn't measured.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "last": {
           "$ref": "#/definitions/TokenUsageBreakdown"
         },

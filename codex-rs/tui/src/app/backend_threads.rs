@@ -3,6 +3,7 @@ use super::task_agents::TaskAgents;
 use super::*;
 use crate::backend_id::BackendId;
 use crate::backend_id::ThreadKey;
+use crate::temporary_structured_request::TemporaryThreadKind;
 use codex_app_server_client::AppServerEvent;
 
 impl App {
@@ -264,6 +265,89 @@ impl ParkedSubscription {
     }
 }
 
+pub(super) struct TemporaryRequest {
+    pub(super) kind: TemporaryThreadKind,
+    owner: ThreadKey,
+    sender: mpsc::UnboundedSender<ServerNotification>,
+    cost: Option<codex_protocol::ApiTokenCost>,
+}
+
+impl App {
+    pub(super) fn register_temporary_request(
+        &mut self,
+        owner: ThreadKey,
+        helper: ThreadId,
+        kind: TemporaryThreadKind,
+    ) -> mpsc::UnboundedReceiver<ServerNotification> {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        self.threads.temporary_structured_requests.insert(
+            owner.backend_id.thread(helper),
+            TemporaryRequest {
+                kind,
+                owner,
+                sender,
+                cost: None,
+            },
+        );
+        receiver
+    }
+
+    pub(super) fn route_temporary_notification(
+        &mut self,
+        key: ThreadKey,
+        notification: &ServerNotification,
+    ) -> bool {
+        let Some(request) = self.threads.temporary_structured_requests.get_mut(&key) else {
+            return false;
+        };
+        match notification {
+            ServerNotification::ThreadTokenUsageUpdated(update) => {
+                // Several updates can describe the same response. Only the last
+                // cumulative receipt belongs in the originating view's total.
+                if let Some(cost) = &update.token_usage.api_cost
+                    && request
+                        .cost
+                        .as_ref()
+                        .is_none_or(|saved| cost.response_count() >= saved.response_count())
+                {
+                    request.cost = Some(cost.clone());
+                }
+            }
+            ServerNotification::ItemCompleted(_) | ServerNotification::TurnCompleted(_) => {
+                // Cancellation drops the receiver before the interrupt and
+                // detach finish. Keep routing usage until helper cleanup.
+                let _ = request.sender.send(notification.clone());
+            }
+            _ => {}
+        }
+        true
+    }
+
+    pub(super) fn finish_temporary_request(&mut self, key: ThreadKey) {
+        if let Some(request) = self.threads.temporary_structured_requests.remove(&key)
+            && let Some(cost) = request.cost
+            && let Some(view) = self.thread_views.get_mut(request.owner)
+        {
+            // A cancelled or superseded result can still have a receipt. Don't
+            // charge whichever tab happens to be selected now.
+            view.chat_widget.include_temporary_cost(cost);
+        }
+    }
+
+    pub(super) fn finish_backend_helpers(&mut self, backend: BackendId) {
+        let helpers = self
+            .threads
+            .temporary_structured_requests
+            .keys()
+            .filter(|key| key.backend_id == backend)
+            .copied()
+            .collect::<Vec<_>>();
+        for helper in helpers {
+            self.finish_temporary_request(helper);
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct BackendThreads {
     pub(super) overview: agents_overview::OverviewThreads,
@@ -288,13 +372,7 @@ pub(super) struct BackendThreads {
         HashMap<ThreadId, VecDeque<crate::chatwidget::RealtimeTranscriptRecord>>,
     pub(super) realtime_replay_order: VecDeque<ThreadId>,
     pub(super) background_voice_error: Option<(ThreadId, String)>,
-    pub(super) temporary_structured_requests: HashMap<
-        ThreadId,
-        (
-            crate::temporary_structured_request::TemporaryThreadKind,
-            mpsc::UnboundedSender<ServerNotification>,
-        ),
-    >,
+    pub(super) temporary_structured_requests: HashMap<ThreadKey, TemporaryRequest>,
     pub(super) pending_thread_titles:
         HashMap<(ThreadId, ThreadTitleDestination), CancellationToken>,
     pub(super) pending_app_server_requests: PendingAppServerRequests,

@@ -83,6 +83,7 @@ impl SamplingRequest {
         let hooks = hooks_for_model_request(session, step);
         let pre_mode = hooks.execution_mode_for_event(HookEventName::PreModelRequest);
         let post_mode = hooks.execution_mode_for_event(HookEventName::PostModelRequest);
+        let send = crate::client::track_api_cost_opening(session, &step.turn, send);
         if pre_mode.is_none() && post_mode.is_none() {
             return send.await?.deliver(&mut None, sampling_turn, settlement);
         }

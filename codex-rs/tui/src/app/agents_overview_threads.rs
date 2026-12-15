@@ -204,6 +204,10 @@ impl App {
                 self.repaint_agents_overview();
             }
             ServerNotification::ThreadTokenUsageUpdated(usage) => {
+                // A price-only update mustn't displace a queued token count
+                if !usage.token_usage.has_token_counts() {
+                    return startup_restored;
+                }
                 if self.threads.overview.threads.contains_key(&thread_id) {
                     self.threads
                         .overview

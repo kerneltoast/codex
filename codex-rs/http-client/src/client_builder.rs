@@ -40,6 +40,7 @@ pub struct HttpClientBuilder {
     disable_pool_idle_timeout: bool,
     pub(crate) default_headers: Option<HeaderMap>,
     follow_redirects: bool,
+    observe_dispatch: bool,
     pub(crate) redirect_observed: Option<Arc<AtomicBool>>,
     pub(crate) connect_timeout: Option<Duration>,
     chatgpt_cloudflare_cookie_store: bool,
@@ -169,6 +170,13 @@ impl HttpClientBuilder {
     /// Use a fresh flag for each operation whose retry safety depends on its redirect history.
     pub fn with_redirect_tracking(mut self, redirect_observed: Arc<AtomicBool>) -> Self {
         self.redirect_observed = Some(redirect_observed);
+        self
+    }
+
+    /// Report automatic POST redirects to the current request's dispatch
+    /// observer without changing the client's redirect policy.
+    pub fn with_dispatch_tracking(mut self) -> Self {
+        self.observe_dispatch = true;
         self
     }
 
@@ -457,9 +465,16 @@ impl HttpClientBuilder {
         }
         if !self.follow_redirects {
             builder = builder.redirect(reqwest::redirect::Policy::none());
-        } else if let Some(redirect_observed) = self.redirect_observed {
+        } else if self.observe_dispatch || self.redirect_observed.is_some() {
+            let track_dispatch = self.observe_dispatch;
+            let observed = self.redirect_observed;
             builder = builder.redirect(reqwest::redirect::Policy::custom(move |attempt| {
-                redirect_observed.store(/*val*/ true, Ordering::Relaxed);
+                if let Some(observed) = &observed {
+                    observed.store(/*val*/ true, Ordering::Relaxed);
+                }
+                if track_dispatch {
+                    crate::transport::redirect(&attempt);
+                }
                 reqwest::redirect::Policy::default().redirect(attempt)
             }));
         }
@@ -484,6 +499,7 @@ impl Default for HttpClientBuilder {
             disable_pool_idle_timeout: false,
             default_headers: None,
             follow_redirects: true,
+            observe_dispatch: false,
             redirect_observed: None,
             connect_timeout: None,
             chatgpt_cloudflare_cookie_store: false,

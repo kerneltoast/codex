@@ -2,13 +2,12 @@
 
 use super::CurrentClientSetup;
 use codex_api::ReqwestTransport;
-use codex_http_client::ClientRouteClass;
 use codex_http_client::HttpClient;
 use codex_http_client::HttpClientFactory;
 use codex_http_client::HttpClientReuseKey;
 use codex_login::AuthOwner;
 use codex_login::default_client::ClientRedirectPolicy;
-use codex_login::default_client::create_client_for_route_with_settings;
+use codex_login::default_client::create_responses_client;
 use codex_login::default_client::default_headers;
 use codex_model_provider::ResponsesConnectionKey;
 use codex_protocol::error::Result;
@@ -107,13 +106,7 @@ impl ResponsesTransportCache {
         let settings = settings.map(Arc::new);
         let build_settings = settings.clone();
         let client = tokio::task::spawn_blocking(move || {
-            create_client_for_route_with_settings(
-                &factory,
-                &url,
-                ClientRouteClass::Api,
-                key.redirects,
-                build_settings,
-            )
+            create_responses_client(&factory, &url, key.redirects, build_settings)
         })
         .await?
         .map_err(std::io::Error::from)?;

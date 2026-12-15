@@ -362,6 +362,11 @@ async fn start_listener(
         && matches!(config_snapshot.session_source, SessionSource::SubAgent(_));
     let thread_settings_baseline = thread_settings_from_config_snapshot(&config_snapshot).ok();
     let thread_state = Arc::clone(listener_state.state());
+
+    // An attached thread can finish after we replay its parent's price but
+    // before the listener task starts. Subscribe before publishing the listener
+    // or we'll miss the last update.
+    let mut linked_costs = conversation.linked_cost_updates();
     let (mut listener_command_rx, listener_generation, mut unloading_state, attached) = {
         let (created, connection_ids, raw_events_enabled) = match &startup {
             ListenerStartup::Active => (false, &[][..], false),
@@ -540,6 +545,7 @@ async fn start_listener(
         == codex_protocol::protocol::ThreadHistoryMode::Paginated
         && conversation.rollout_path().is_some();
     tokio::spawn(async move {
+        let mut linked_cost_pending = false;
         let mut replays = JoinSet::new();
         let mut mcp_turn_id = String::new();
         let mut mcp_result_ids = Vec::new();
@@ -670,6 +676,32 @@ async fn start_listener(
                         if state.listener_generation == listener_generation {
                             state.release_saved_mcp_results(&saved.data);
                         }
+                    }
+                }
+                Ok(()) = linked_costs.changed(), if !linked_cost_pending => {
+                    linked_cost_pending = true;
+                }
+                (delivery, snapshot) = async {
+                    let delivery = lock_usage_delivery(&conversation).await;
+                    (delivery, conversation.linked_cost_update().await)
+                }, if linked_cost_pending => {
+                    // A child can finish while its parent is idle. Don't repeat
+                    // a newer count ahead of older events. A writer can enqueue
+                    // both while we wait for the snapshot.
+                    if conversation.queued_event_count() != 0 {
+                        continue;
+                    }
+                    linked_cost_pending = false;
+                    if let Some(snapshot) = snapshot {
+                        let connections = thread_state_manager.subscribed_connection_ids(conversation_id).await;
+                        super::token_usage_replay::send_snapshot(
+                            &outgoing_for_task,
+                            &connections,
+                            conversation_id,
+                            &conversation,
+                            snapshot,
+                            delivery,
+                        ).await;
                     }
                 }
                 idle_guard = async {
@@ -1386,14 +1418,12 @@ async fn handle_pending_thread_resume_request(
             .send_server_notification_to_connections(&[connection_id], notification)
             .await;
     }
-    // Warm metadata-only resumes skip history reconstruction. Cold paginated children can
-    // replay usage using attribution captured before the listener was attached.
-    if let Some(token_usage_turn_id) = token_usage_turn_id {
-        // Rejoining a loaded thread has the same UI contract as a cold resume, but
-        // uses the live conversation state instead of reconstructing a new session.
-        send_thread_token_usage_update_to_connection(
+    // Let a running turn report its own usage. Replaying the previous count
+    // here could put it after the new turn's updates.
+    if token_usage_turn_id.is_some() || !has_live_in_progress_turn {
+        send_restored_token_usage(
             outgoing,
-            connection_id,
+            &[connection_id],
             conversation_id,
             conversation.as_ref(),
             token_usage_turn_id,

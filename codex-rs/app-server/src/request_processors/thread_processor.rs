@@ -782,9 +782,20 @@ impl ThreadRequestProcessor {
         self.outgoing.send_response(request_id, response).await;
         self.outgoing
             .send_server_notification(ServerNotification::ThreadReverted(
-                ThreadRevertedNotification { thread_id },
+                ThreadRevertedNotification {
+                    thread_id: thread_id.to_string(),
+                },
             ))
             .await;
+        // Subscribers discard the old counters at thread/reverted. The
+        // replacement can still have usage from before the cut.
+        if let Ok(thread) = self.thread_manager.get_thread(thread_id).await {
+            let subscribers = self
+                .thread_state_manager
+                .subscribed_connection_ids(thread_id)
+                .await;
+            send_restored_token_usage(&self.outgoing, &subscribers, thread_id, &thread, None).await;
+        }
         Ok(None)
     }
 
@@ -2450,7 +2461,7 @@ impl ThreadRequestProcessor {
         params: ThreadRevertParams,
         app_server_client_name: Option<String>,
         app_server_client_version: Option<String>,
-    ) -> Result<(ThreadRevertResponse, String), JSONRPCErrorError> {
+    ) -> Result<(ThreadRevertResponse, ThreadId), JSONRPCErrorError> {
         let _thread_list_state_permit = self.acquire_thread_list_state_permit().await?;
         let ThreadRevertParams {
             thread_id,
@@ -2654,7 +2665,7 @@ impl ThreadRequestProcessor {
             )
             .await?;
         revert_result?;
-        Ok((response, thread_id.to_string()))
+        Ok((response, thread_id))
     }
 
     async fn reload_paginated_thread(
@@ -4924,21 +4935,16 @@ impl ThreadRequestProcessor {
                 self.outgoing
                     .send_response_with_thread_originator(request_id, response, thread_originator)
                     .await;
-                // `excludeTurns` is explicitly the cheap resume path, so avoid
-                // rebuilding history only to attribute a replayed usage update.
-                if let Some(token_usage_turn_id) = token_usage_turn_id {
-                    // The client needs restored usage before it starts another turn.
-                    // Sending after the response preserves JSON-RPC request ordering while
-                    // still filling the status line before the next turn lifecycle begins.
-                    send_thread_token_usage_update_to_connection(
-                        &self.outgoing,
-                        connection_id,
-                        thread_id,
-                        codex_thread.as_ref(),
-                        token_usage_turn_id,
-                    )
-                    .await;
-                }
+                // The session can identify the turn for a usage update even if
+                // the client didn't request a page of turns.
+                send_restored_token_usage(
+                    &self.outgoing,
+                    &[connection_id],
+                    thread_id,
+                    codex_thread.as_ref(),
+                    token_usage_turn_id,
+                )
+                .await;
                 self.thread_goal_processor
                     .emit_resume_goal_snapshot(thread_id)
                     .await;
@@ -6341,12 +6347,12 @@ impl ThreadRequestProcessor {
         if let Some(token_usage_turn_id) = token_usage_turn_id {
             // Mirror the resume contract for forks: the new thread is usable as soon
             // as the response arrives, so restored usage must follow immediately.
-            send_thread_token_usage_update_to_connection(
+            send_restored_token_usage(
                 &self.outgoing,
-                connection_id,
+                &[connection_id],
                 thread_id,
                 forked_thread.as_ref(),
-                token_usage_turn_id,
+                Some(token_usage_turn_id),
             )
             .await;
         }

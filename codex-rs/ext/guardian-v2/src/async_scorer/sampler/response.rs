@@ -9,8 +9,10 @@ use std::time::Duration;
 
 use super::ClassifierUsage;
 use codex_api::ApiError;
+use codex_api::ReceiptKind;
 use codex_api::ResponseEvent;
 use codex_api::ResponseInterrupt;
+use codex_api::ResponseReceipt;
 use codex_api::ResponseStream;
 use codex_extension_api::ExtensionMetrics;
 
@@ -38,8 +40,13 @@ impl PendingResponse {
     }
 
     pub(super) async fn next(&mut self) -> Option<Result<ResponseEvent, ApiError>> {
-        let event = self.response.as_mut()?.0.rx_event.recv().await?;
-        record_terminal_usage(self.metrics.as_deref(), self.usage.as_ref(), &event);
+        let stream = &mut self.response.as_mut()?.0;
+        let event = stream.rx_event.recv().await?;
+        if matches!(event, Ok(ResponseEvent::Completed { .. }) | Err(_))
+            && let Some(receipt) = stream.meter.receipt()
+        {
+            record_terminal_usage(self.metrics.take().as_deref(), self.usage.take(), &receipt);
+        }
         Some(event)
     }
 
@@ -58,24 +65,31 @@ impl Drop for PendingResponse {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
-        // Signal before cleanup is scheduled so the transport can skip undispatched work.
-        // Completion may already be queued even if the interrupt receiver has closed.
+        // Interrupt before scheduling cleanup so the transport can skip
+        // undispatched work even if the cleanup task hasn't started yet.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
         if let Some(interrupt) = stream.interrupt.take() {
-            let _ = interrupt.send(ResponseInterrupt::Cancel {
-                deadline: tokio::time::Instant::now() + Duration::from_secs(/*secs*/ 1),
-            });
+            let _ = interrupt.send(ResponseInterrupt::Cancel { deadline });
         } else {
-            // HTTP has no interrupt handshake. Drain only events already buffered.
+            // HTTP has no interrupt handshake. Drain only buffered events.
             stream.rx_event.close();
         }
         let metrics = self.metrics.take();
         let usage = self.usage.take();
         runtime.spawn(async move {
             while let Some(event) = stream.rx_event.recv().await {
-                record_terminal_usage(metrics.as_deref(), usage.as_ref(), &event);
                 if matches!(event, Ok(ResponseEvent::Completed { .. }) | Err(_)) {
                     break;
                 }
+            }
+            // Closing a full queue can discard a terminal event after the
+            // decoder has read the usage. Share the interrupt deadline and take
+            // only the work that next() hasn't already accounted for.
+            if (metrics.is_some() || usage.is_some())
+                && let Ok(Some(receipt)) =
+                    tokio::time::timeout_at(deadline, stream.meter.finish()).await
+            {
+                record_terminal_usage(metrics.as_deref(), usage, &receipt);
             }
             // The transport retires failed streams before reporting an error. Clean EOF
             // also leaves an unused socket reusable when cancellation preceded dispatch.
@@ -86,34 +100,26 @@ impl Drop for PendingResponse {
 
 fn record_terminal_usage(
     metrics: Option<&dyn ExtensionMetrics>,
-    recorder: Option<&Arc<ClassifierUsage>>,
-    event: &Result<ResponseEvent, ApiError>,
+    recorder: Option<Arc<ClassifierUsage>>,
+    receipt: &ResponseReceipt,
 ) {
-    let (response_id, usage) = match event {
-        Ok(ResponseEvent::Completed {
-            response_id,
-            token_usage,
-            ..
-        }) => {
-            record_token_usage(metrics, token_usage.as_ref());
-            (Some(response_id), token_usage.as_ref())
-        }
-        Err(ApiError::ResponseIncomplete(incomplete)) => (
-            incomplete.response_id.as_ref(),
-            incomplete.token_usage.as_ref(),
-        ),
-        _ => return,
-    };
-    if let (Some(recorder), Some(response_id), Some(usage)) = (recorder, response_id, usage) {
-        // Keep storage off the decision path. The classifier's receiver keeps
-        // thread shutdown waiting until this write finishes.
-        let classifier = Arc::clone(recorder);
+    let incomplete_error = receipt.kind.delivery_kind() != ReceiptKind::Completed;
+    if !incomplete_error {
+        record_token_usage(metrics, receipt.token_usage.as_ref());
+    }
+    if let (Some(classifier), Some(response_id), Some(usage)) = (
+        recorder,
+        receipt.response_id.as_ref(),
+        receipt.token_usage.as_ref(),
+    ) {
+        // The classifier's receiver keeps thread shutdown waiting for the write
+        // without delaying the review decision.
         let response_id = response_id.clone();
         let usage = usage.clone();
         let attribution = codex_protocol::protocol::GuardianResponseAttribution {
             parent_turn_id: classifier.parent_turn_id.clone(),
             model: super::MODEL.to_owned(),
-            incomplete_error: event.is_err(),
+            incomplete_error,
         };
         tokio::spawn(async move {
             classifier

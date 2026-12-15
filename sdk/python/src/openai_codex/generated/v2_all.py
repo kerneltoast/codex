@@ -224,6 +224,38 @@ class AnswerReplacement(RootModel[WellbeingPromptHelplineAnswerReplacement]):
     root: WellbeingPromptHelplineAnswerReplacement
 
 
+class ApiLinkedCost(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    equivalent_usd_nanos: Annotated[int, Field(alias="equivalentUsdNanos", ge=0)]
+    threads: Annotated[int, Field(ge=0)]
+    usd_nanos: Annotated[int, Field(alias="usdNanos", ge=0)]
+
+
+class ApiModelCost(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    compaction_responses: Annotated[int, Field(alias="compactionResponses", ge=0)]
+    compaction_usd_nanos: Annotated[int, Field(alias="compactionUsdNanos", ge=0)]
+    long_context_responses: Annotated[int, Field(alias="longContextResponses", ge=0)]
+    long_context_usd_nanos: Annotated[int, Field(alias="longContextUsdNanos", ge=0)]
+    model: str
+    responses: Annotated[int, Field(ge=0)]
+    usd_nanos: Annotated[int, Field(alias="usdNanos", ge=0)]
+
+
+class ApiTokenCostBreakdown(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    cache_write_usd_nanos: Annotated[int, Field(alias="cacheWriteUsdNanos", ge=0)]
+    cached_input_usd_nanos: Annotated[int, Field(alias="cachedInputUsdNanos", ge=0)]
+    input_usd_nanos: Annotated[int, Field(alias="inputUsdNanos", ge=0)]
+    output_usd_nanos: Annotated[int, Field(alias="outputUsdNanos", ge=0)]
+
+
 class AppBranding(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -4627,14 +4659,6 @@ class OtherResponseItem(BaseModel):
     type: Annotated[Literal["other"], Field(title="OtherResponseItemType")]
 
 
-class ResponseUsageMetadata(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    amount: str | None = None
-    metadata: Any | None = None
-
-
 class SearchResponsesApiWebSearchAction(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -7957,6 +7981,52 @@ class AnswerAnnotation(RootModel[AnswerAnnotation1]):
     root: AnswerAnnotation1
 
 
+class ApiResponseCost(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    compaction: bool | None = None
+    cost: ApiTokenCostBreakdown | None = None
+    model: str
+    pro: bool
+    rate_date: Annotated[str, Field(alias="rateDate")]
+    service_tier: Annotated[str | None, Field(alias="serviceTier")] = None
+    subscription: Annotated[
+        bool | None, Field(description="This is a standard API equivalent, not an API charge")
+    ] = None
+    unavailable_reason: Annotated[str | None, Field(alias="unavailableReason")] = None
+
+
+class ApiSubscriptionCost(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    models: list[ApiModelCost]
+    priced: ApiTokenCostBreakdown
+    priced_responses: Annotated[int, Field(alias="pricedResponses", ge=0)]
+    unpriced_responses: Annotated[int, Field(alias="unpricedResponses", ge=0)]
+
+
+class ApiTokenCost(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    history_incomplete: Annotated[
+        bool,
+        Field(
+            alias="historyIncomplete",
+            description="Older usage, missing response records, or a previous client may leave a gap",
+        ),
+    ]
+    models: list[ApiModelCost] | None = None
+    priced: ApiTokenCostBreakdown
+    priced_responses: Annotated[int, Field(alias="pricedResponses", ge=0)]
+    rate_dates: Annotated[list[str] | None, Field(alias="rateDates")] = []
+    subscription: ApiSubscriptionCost | None = None
+    unavailable_reasons: Annotated[list[str], Field(alias="unavailableReasons")]
+    unpriced_responses: Annotated[int, Field(alias="unpricedResponses", ge=0)]
+
+
 class AppConfig(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -10539,17 +10609,6 @@ class RateLimitResetCreditsSummary(BaseModel):
     ] = None
 
 
-class RawResponseCompletedNotification(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    response_id: Annotated[str, Field(alias="responseId")]
-    thread_id: Annotated[str, Field(alias="threadId")]
-    turn_id: Annotated[str, Field(alias="turnId")]
-    usage: TokenUsageBreakdown | None = None
-    usage_metadata: Annotated[ResponseUsageMetadata | None, Field(alias="usageMetadata")] = None
-
-
 class MessageResponseItem(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -10584,6 +10643,17 @@ class ConfigurationUpdateResponseItem(BaseModel):
     type: Annotated[
         Literal["configuration_update"], Field(title="ConfigurationUpdateResponseItemType")
     ]
+
+
+class ResponseUsageMetadata(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    amount: str | None = None
+    api_cost: Annotated[ApiResponseCost | None, Field(alias="apiCost")] = None
+    metadata: Any | None = None
+    response_model: Annotated[str | None, Field(alias="responseModel")] = None
+    service_tier: Annotated[str | None, Field(alias="serviceTier")] = None
 
 
 class ReviewStartParams(BaseModel):
@@ -12232,24 +12302,6 @@ class RealtimeThreadTimelineEntry(BaseModel):
     type: Annotated[Literal["realtime"], Field(title="RealtimeThreadTimelineEntryType")]
 
 
-class ThreadTokenUsage(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    last: TokenUsageBreakdown
-    model_context_window: Annotated[int | None, Field(alias="modelContextWindow")] = None
-    total: TokenUsageBreakdown
-
-
-class ThreadTokenUsageUpdatedNotification(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    thread_id: Annotated[str, Field(alias="threadId")]
-    token_usage: Annotated[ThreadTokenUsage, Field(alias="tokenUsage")]
-    turn_id: Annotated[str, Field(alias="turnId")]
-
-
 class ThreadTurnMetadataExternalResource(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -12529,6 +12581,16 @@ class AgentMessageModeration(BaseModel):
     prompt_wellbeing_results: Annotated[
         list[PromptWellbeingResult] | None, Field(alias="promptWellbeingResults")
     ] = None
+
+
+class ApiCostTree(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    attached: ApiLinkedCost
+    reviews: ApiLinkedCost
+    subagents: ApiLinkedCost
+    total: ApiTokenCost
 
 
 class AppInfo(BaseModel):
@@ -13174,6 +13236,17 @@ class RateLimitSnapshot(BaseModel):
     ] = None
 
 
+class RawResponseCompletedNotification(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    response_id: Annotated[str, Field(alias="responseId")]
+    thread_id: Annotated[str, Field(alias="threadId")]
+    turn_id: Annotated[str, Field(alias="turnId")]
+    usage: TokenUsageBreakdown | None = None
+    usage_metadata: Annotated[ResponseUsageMetadata | None, Field(alias="usageMetadata")] = None
+
+
 class FunctionCallOutputResponseItem(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -13312,24 +13385,6 @@ class ThreadSettingsUpdatedServerNotification(BaseModel):
         Literal["thread/settings/updated"], Field(title="Thread/settings/updatedNotificationMethod")
     ]
     params: ThreadSettingsUpdatedNotification
-
-
-class ThreadTokenUsageUpdatedServerNotification(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    emitted_at_ms: Annotated[
-        int | None,
-        Field(
-            alias="emittedAtMs",
-            description="Unix timestamp (in milliseconds) when app-server emitted this notification.",
-        ),
-    ] = None
-    method: Annotated[
-        Literal["thread/tokenUsage/updated"],
-        Field(title="Thread/tokenUsage/updatedNotificationMethod"),
-    ]
-    params: ThreadTokenUsageUpdatedNotification
 
 
 class HookCompletedServerNotification(BaseModel):
@@ -13695,6 +13750,45 @@ class ThreadTimelineEntry(
         | TurnCompletedThreadTimelineEntry,
         Field(description="EXPERIMENTAL - one item or turn boundary in canonical rollout order."),
     ]
+
+
+class ThreadTokenUsage(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    api_cost: Annotated[
+        ApiTokenCost | None,
+        Field(
+            alias="apiCost",
+            description="Own-thread API token estimates; child threads have separate records",
+        ),
+    ] = None
+    api_cost_tree: Annotated[
+        ApiCostTree | None,
+        Field(
+            alias="apiCostTree",
+            description="Already includes apiCost. Don't add the two estimates.",
+        ),
+    ] = None
+    counts_available: Annotated[
+        bool | None,
+        Field(
+            alias="countsAvailable",
+            description="Whether this price update includes token counts. If false, the required breakdowns contain zeros even though usage wasn't measured.",
+        ),
+    ] = None
+    last: TokenUsageBreakdown
+    model_context_window: Annotated[int | None, Field(alias="modelContextWindow")] = None
+    total: TokenUsageBreakdown
+
+
+class ThreadTokenUsageUpdatedNotification(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    thread_id: Annotated[str, Field(alias="threadId")]
+    token_usage: Annotated[ThreadTokenUsage, Field(alias="tokenUsage")]
+    turn_id: Annotated[str, Field(alias="turnId")]
 
 
 class ThreadTurnsListTurn(BaseModel):
@@ -14273,6 +14367,24 @@ class ReviewStartResponse(BaseModel):
         str, Field(alias="reviewThreadId", description="The thread id supplied to `review/start`.")
     ]
     turn: Turn
+
+
+class ThreadTokenUsageUpdatedServerNotification(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    emitted_at_ms: Annotated[
+        int | None,
+        Field(
+            alias="emittedAtMs",
+            description="Unix timestamp (in milliseconds) when app-server emitted this notification.",
+        ),
+    ] = None
+    method: Annotated[
+        Literal["thread/tokenUsage/updated"],
+        Field(title="Thread/tokenUsage/updatedNotificationMethod"),
+    ]
+    params: ThreadTokenUsageUpdatedNotification
 
 
 class TurnStartedServerNotification(BaseModel):

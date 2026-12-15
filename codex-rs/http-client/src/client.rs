@@ -181,7 +181,7 @@ impl TransportClient {
     ) -> Result<reqwest::Response, reqwest::Error> {
         apply_default_headers(request.headers_mut(), &self.default_headers);
         request.headers_mut().extend(trace_headers());
-        self.inner.execute(request).await
+        crate::transport::execute(&self.inner, request).await
     }
 
     pub(crate) fn log_response(&self, method: &Method, url: &str, response: &reqwest::Response) {

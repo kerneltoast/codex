@@ -3904,7 +3904,7 @@ impl App {
                 );
             }
             AppEvent::GeneratedThreadTitle {
-                backend_id: _,
+                backend_id,
                 cancellation,
                 thread_id,
                 temporary_thread_id,
@@ -3912,7 +3912,7 @@ impl App {
                 result,
             } => {
                 if let Some(temporary_thread_id) = temporary_thread_id {
-                    self.threads.temporary_structured_requests.remove(&temporary_thread_id);
+                    self.finish_temporary_request(backend_id.thread(temporary_thread_id));
                 }
 
                 if cancellation.is_cancelled() {
@@ -4680,7 +4680,7 @@ impl App {
                 );
             }
             AppEvent::RecapGenerated {
-                backend_id: _,
+                backend_id,
                 thread_id,
                 request_id,
                 trigger,
@@ -4689,7 +4689,7 @@ impl App {
                 turn_revision,
                 result,
             } => {
-                self.threads.temporary_structured_requests.remove(&temporary_thread_id);
+                self.finish_temporary_request(backend_id.thread(temporary_thread_id));
                 if let Some(cell) = self.handle_generated_recap(
                     recap::RecapRequest {
                         thread_id,

@@ -469,8 +469,10 @@ async fn collect_compaction_output(
                 if let CodexErrorDetails::ResponseIncomplete(incomplete) = err.details() {
                     match request_kind {
                         CompactionRequestKind::Background { model, .. } => {
-                            if let (Some(id), Some(tokens)) =
-                                (&incomplete.response_id, &incomplete.token_usage)
+                            let api_settled = hook_output.api_owned;
+                            if !api_settled
+                                && let (Some(id), Some(tokens)) =
+                                    (&incomplete.response_id, &incomplete.token_usage)
                             {
                                 sess.forward_guardian_usage(
                                     turn_context,
@@ -480,6 +482,9 @@ async fn collect_compaction_output(
                                     /*incomplete_error*/ true,
                                 )
                                 .await;
+                            }
+                            if api_settled {
+                                sess.send_token_count_event(turn_context).await;
                             }
                             // Match completed background requests without replacing the terminal error.
                             let usage = SamplingUsage {
@@ -533,12 +538,19 @@ async fn collect_compaction_output(
                             &response_id,
                             usage.provider.as_ref(),
                             usage_metadata.as_ref(),
+                            usage.charge.api_owned,
                         )
                         .await;
                     }
                     CompactionRequestKind::Background { model, .. } => {
+                        let api_settled = usage.charge.api_owned;
+                        if api_settled {
+                            sess.send_token_count_event(turn_context).await;
+                        }
                         // Count the request even if its summary is never installed.
-                        if let Some(tokens) = &usage.provider {
+                        // API delivery settlement already forwarded this response before
+                        // exposing it to this collector. Other providers settle here.
+                        if !api_settled && let Some(tokens) = &usage.provider {
                             sess.forward_guardian_usage(
                                 turn_context,
                                 model,
@@ -1647,6 +1659,7 @@ mod tests {
                     reason: "max_output_tokens".into(),
                     response_id: Some("compact".into()),
                     token_usage: Some(usage.clone()),
+                    usage_metadata: None,
                 }),
             )))
         } else {
@@ -1706,6 +1719,7 @@ mod tests {
         let stream = response_stream(vec![SamplingEvent {
             event: Err(CodexErr::new(CodexErrorDetails::ResponseIncomplete(
                 Box::new(codex_protocol::error::ResponseIncompleteError {
+                    usage_metadata: None,
                     partial_output: vec![],
                     reason: "max_output_tokens".to_string(),
                     response_id: Some("resp-background".to_string()),
@@ -1880,6 +1894,7 @@ mod tests {
                 usage_metadata: Some(codex_protocol::ResponseUsageMetadata {
                     amount: Some("0.125".to_string()),
                     metadata: Some(serde_json::json!({ "extra": { "label": "example" } })),
+                    ..Default::default()
                 }),
                 reasoning_removals: None,
                 end_turn: Some(true),
@@ -1910,6 +1925,7 @@ mod tests {
             Some(codex_protocol::ResponseUsageMetadata {
                 amount: Some("0.125".to_string()),
                 metadata: Some(serde_json::json!({ "extra": { "label": "example" } })),
+                ..Default::default()
             })
         );
         assert_eq!(

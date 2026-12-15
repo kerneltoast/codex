@@ -57,6 +57,24 @@ fn generate_reference(output: &Path) -> color_eyre::Result<String> {
         items.join(" | ")
     )?;
     writeln!(generated, "export {}", RateLimitWindow::decl())?;
+    writeln!(
+        generated,
+        "export {}",
+        codex_protocol::ApiTokenCostBreakdown::decl()
+    )?;
+    writeln!(generated, "export {}", codex_protocol::ApiModelCost::decl())?;
+    writeln!(
+        generated,
+        "export {}",
+        codex_protocol::ApiSubscriptionCost::decl()
+    )?;
+    writeln!(
+        generated,
+        "export {}",
+        codex_protocol::ApiLinkedCost::decl()
+    )?;
+    writeln!(generated, "export {}", codex_protocol::ApiTokenCost::decl())?;
+    writeln!(generated, "export {}", codex_protocol::ApiCostTree::decl())?;
     // Keep the bundled reference self-contained for providers that copy this file.
     generated.push('\n');
     generated.push_str(&crate::ui_tree::typescript::reference(output)?);

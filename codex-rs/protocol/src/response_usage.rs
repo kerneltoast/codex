@@ -11,4 +11,11 @@ use ts_rs::TS;
 pub struct ResponseUsageMetadata {
     pub amount: Option<String>,
     pub metadata: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<String>,
+    /// Calculated by the client from the captured request and reported usage
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_cost: Option<crate::ApiResponseCost>,
 }

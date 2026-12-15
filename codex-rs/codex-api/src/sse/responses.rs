@@ -34,6 +34,11 @@ use tokio::time::timeout;
 use tracing::debug;
 use tracing::trace;
 
+#[path = "response_receipts.rs"]
+pub(crate) mod receipts;
+
+use receipts::ReceiptPublisher;
+
 const X_REASONING_INCLUDED_HEADER: &str = "x-reasoning-included";
 const X_CODEX_TURN_STATE_HEADER: &str = "x-codex-turn-state";
 const OPENAI_MODEL_HEADER: &str = "openai-model";
@@ -80,6 +85,7 @@ pub fn spawn_response_stream(
         let _ = turn_state.set(header_value.to_string());
     }
     let (tx_event, rx_event) = mpsc::channel::<Result<ResponseEvent, ApiError>>(1600);
+    let (publisher, meter) = ReceiptPublisher::new(server_model.clone());
     tokio::spawn(async move {
         if let Some(model) = server_model {
             let _ = tx_event.send(Ok(ResponseEvent::ServerModel(model))).await;
@@ -102,11 +108,13 @@ pub fn spawn_response_stream(
             telemetry,
             safety_buffering_treatment,
             chunked,
+            &publisher,
         )
         .await;
     });
 
     ResponseStream {
+        meter,
         routing_affinity: None,
         rx_event,
         upstream_request_id,
@@ -118,6 +126,8 @@ pub fn spawn_response_stream(
 #[allow(dead_code)]
 struct ResponseCompleted {
     id: String,
+    model: Option<String>,
+    service_tier: Option<String>,
     #[serde(default)]
     usage: Option<ResponseCompletedUsage>,
     usage_metadata: Option<ResponseUsageMetadata>,
@@ -396,6 +406,35 @@ impl ResponsesEventError {
     }
 }
 
+fn response_usage(response: &Value) -> Option<TokenUsage> {
+    serde_json::from_value::<ResponseCompletedUsage>(response.get("usage")?.clone())
+        .ok()
+        .map(Into::into)
+}
+
+fn response_usage_metadata(response: &Value) -> ResponseUsageMetadata {
+    ResponseUsageMetadata {
+        amount: response
+            .get("usage_metadata")
+            .and_then(|m| m.get("amount"))
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        metadata: response
+            .get("usage")
+            .filter(|usage| !usage.is_null())
+            .cloned(),
+        response_model: response
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        service_tier: response
+            .get("service_tier")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        api_cost: None,
+    }
+}
+
 // Diagnostic fields are optional and must never make an otherwise valid response fail.
 fn reasoning_removals(response: &Value) -> Option<BTreeMap<ReasoningRemovalReason, i64>> {
     let transformations = response.get("input_transformations")?.as_array()?;
@@ -512,14 +551,10 @@ pub fn process_responses_event(
                         .and_then(|response| response.get("id"))
                         .and_then(Value::as_str)
                         .map(str::to_owned);
-                    let token_usage = response
-                        .and_then(|response| response.get("usage"))
-                        .and_then(|usage| {
-                            serde_json::from_value::<ResponseCompletedUsage>(usage.clone()).ok()
-                        })
-                        .map(Into::into);
+                    let token_usage = response.and_then(response_usage);
                     return Err(ResponsesEventError::Api(ApiError::ResponseIncomplete(
                         Box::new(ResponseIncompleteError {
+                            usage_metadata: response.map(response_usage_metadata),
                             partial_output: response
                                 .and_then(|r| r.get("output")?.as_array())
                                 .into_iter()
@@ -546,6 +581,15 @@ pub fn process_responses_event(
                     Ok(mut resp) => {
                         if let Some(metadata) = metadata {
                             resp.usage_metadata.get_or_insert_default().metadata = Some(metadata);
+                        }
+                        if resp.usage_metadata.is_some()
+                            || resp.model.is_some()
+                            || resp.service_tier.is_some()
+                        {
+                            let metadata = resp.usage_metadata.get_or_insert_default();
+                            metadata.response_model = resp.model;
+                            metadata.service_tier = resp.service_tier;
+                            metadata.api_cost = None;
                         }
                         return Ok(Some(ResponseEvent::Completed {
                             response_id: resp.id,
@@ -624,6 +668,7 @@ pub async fn process_sse(
         telemetry,
         SafetyBufferingTreatment::default(),
         /*chunked*/ false,
+        &ReceiptPublisher::new(None).0,
     )
     .await;
 }
@@ -635,6 +680,7 @@ async fn process_sse_with_treatment(
     telemetry: Option<Arc<dyn SseTelemetry>>,
     safety_buffering_treatment: SafetyBufferingTreatment,
     chunked: bool,
+    publisher: &ReceiptPublisher,
 ) {
     let mut stream = (&mut body).eventsource();
     let mut last_server_model: Option<String> = None;
@@ -693,7 +739,9 @@ async fn process_sse_with_treatment(
         let safety_buffering = event.safety_buffering(&safety_buffering_treatment);
         let metadata_events = event.metadata_events(safety_buffering);
 
-        if let Some(model) = event.response_model()
+        let model = event.response_model();
+        let decoded = publisher.decode(event, model.as_deref().or(last_server_model.as_deref()));
+        if let Some(model) = model
             && last_server_model.as_deref() != Some(model.as_str())
         {
             if tx_event
@@ -711,7 +759,7 @@ async fn process_sse_with_treatment(
             }
         }
 
-        match process_responses_event(event) {
+        match decoded {
             Ok(Some(event)) => {
                 let is_completed = matches!(event, ResponseEvent::Completed { .. });
                 if tx_event.send(Ok(event)).await.is_err() {

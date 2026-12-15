@@ -975,6 +975,7 @@ async fn drain_to_completed(
                     &response_id,
                     token_usage.as_ref(),
                     usage_metadata.as_ref(),
+                    hook_output.api_owned,
                 )
                 .await;
                 sess.update_token_usage_info(

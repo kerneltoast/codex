@@ -56,13 +56,20 @@ impl App {
         }
     }
 
+    pub(super) fn invalidate_reverted_view(&mut self, key: ThreadKey) {
+        if let Some(view) = self.thread_views.get_mut(key) {
+            view.chat_widget.clear_transcript_usage();
+        }
+        self.note_thread_stream_gap(key);
+    }
+
     pub(super) fn handle_background_notification(
         &mut self,
         key: ThreadKey,
         notification: ServerNotification,
     ) {
         if matches!(notification, ServerNotification::ThreadReverted(_)) {
-            self.note_thread_stream_gap(key);
+            self.invalidate_reverted_view(key);
             return;
         }
         if matches!(notification, ServerNotification::ThreadRealtimeStarted(_)) {

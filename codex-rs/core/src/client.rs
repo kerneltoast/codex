@@ -34,12 +34,15 @@ use std::sync::OnceLock;
 mod http_transport;
 mod pro_reasoning;
 mod response_delivery;
+mod response_tracking;
 #[path = "client_tool_metadata.rs"]
 mod tool_metadata;
 
 pub(crate) use http_transport::ResponsesTurnState;
 use http_transport::TransportPreparation;
 use response_delivery::ResponseDelivery;
+use response_tracking::ResponseTracking;
+pub(crate) use response_tracking::track_api_cost_opening;
 
 use crate::CodexResponsesHeaders;
 use crate::PromptCacheKey;
@@ -2413,7 +2416,7 @@ impl ResponsesHttpExecutor<'_> {
             let kind = codex_extension_api::ModelRequestKind::Generation;
             let contributors = &self.client.request_contributors;
             crate::model_request::check_budget(contributors, &thread_id, kind).await?;
-            let (transport, preparation) = turn_state.http.for_request(&client_setup).await?;
+            let (mut transport, preparation) = turn_state.http.for_request(&client_setup).await?;
             // Another turn may have exhausted the budget during blocking work.
             if preparation == TransportPreparation::Blocking {
                 crate::model_request::check_budget(contributors, &thread_id, kind).await?;
@@ -2442,6 +2445,14 @@ impl ResponsesHttpExecutor<'_> {
                 }
                 request.input = input;
             }
+            let tracking = ResponseTracking::capture(
+                self.client,
+                &client_setup,
+                &request,
+                responses_metadata.request_kind,
+                /*warmup*/ false,
+            );
+            tracking.observe_http(&mut transport);
             let client = ApiResponsesClient::new(
                 transport,
                 self.client.http_provider(client_setup.api_provider),
@@ -2471,6 +2482,7 @@ impl ResponsesHttpExecutor<'_> {
                     return Ok(OpenedModelResponse {
                         stream,
                         wait_for_output: false,
+                        tracking,
                         telemetry: request_session_telemetry,
                         trace: inference_trace_attempt,
                         client: Arc::clone(&self.client.state),
@@ -2630,6 +2642,13 @@ impl ModelClientSession {
             } else {
                 session_telemetry_for_request(session_telemetry, &request)
             };
+            let tracking = ResponseTracking::capture(
+                &self.client,
+                &client_setup,
+                &request,
+                responses_metadata.request_kind,
+                warmup,
+            );
             match self
                 .websocket_connection(WebsocketConnectParams {
                     session_telemetry,
@@ -2867,7 +2886,7 @@ impl ModelClientSession {
                 payload.input,
             );
             let stream_result = websocket_connection
-                .stream_request_with_observer(
+                .stream_request_with_observer_and_telemetry(
                     ws_request,
                     self.websocket_session.connection_reused(),
                     Some(Arc::clone(&self.turn_state.token)),
@@ -2888,6 +2907,7 @@ impl ModelClientSession {
                             },
                         )
                     },
+                    tracking.websocket_dispatch(),
                 )
                 .await;
             if let Some(original_item_ids) = original_item_ids {
@@ -2921,6 +2941,7 @@ impl ModelClientSession {
             let stream = OpenedModelResponse {
                 stream: stream_result,
                 wait_for_output: false,
+                tracking,
                 telemetry: request_session_telemetry,
                 trace: inference_trace_attempt,
                 client: Arc::clone(&self.client.state),
@@ -3308,6 +3329,7 @@ pub(crate) struct OpenedModelResponse {
     stream: codex_api::ResponseStream,
     /// Defer provisional events until this attempt has output to publish.
     pub(crate) wait_for_output: bool,
+    tracking: ResponseTracking,
     telemetry: SessionTelemetry,
     trace: InferenceTraceAttempt,
     client: Arc<ModelClientState>,
@@ -3330,7 +3352,9 @@ impl OpenedModelResponse {
         sampling_turn: Option<Arc<TurnContext>>,
         settlement: Option<(Arc<crate::session::session::Session>, Arc<TurnContext>)>,
     ) -> Result<SamplingStream> {
-        let delivery = ResponseDelivery::new(attempt, settlement, self.wait_for_output);
+        let mut delivery = ResponseDelivery::new(attempt, settlement, self.wait_for_output)
+            .with_api_cost(self.tracking.request.take());
+        delivery.track_dispatch(self.tracking.delivery_started(), self.stream.meter.clone());
         let routing_affinity = self.stream.routing_affinity.take();
         let request_id = self.stream.upstream_request_id.take();
         let interrupt = self.stream.interrupt.take();
@@ -3362,6 +3386,11 @@ impl OpenedModelResponse {
                 .boxed()
         } else {
             provider_stream
+        };
+        let provider_stream = if self.interceptors.is_empty() {
+            provider_stream
+        } else {
+            delivery.settle_before_interception(provider_stream)
         };
         let events = crate::model_request::intercept_stream(provider_stream, self.interceptors);
         let mut stream = map_response_events(
@@ -3418,6 +3447,8 @@ where
             let event = tokio::select! {
                 biased;
                 _ = consumer_dropped.cancelled() => {
+                    drop(api_stream);
+                    delivery.settle_missing_api_usage().await;
                     inference_trace_attempt.record_cancelled(
                         STREAM_DROPPED_REASON,
                         upstream_request_id,
@@ -3430,14 +3461,16 @@ where
             let Some(event) = event else {
                 break;
             };
+            delivery.observe_api_output(&event);
             let overflow = delivery.would_overflow(&event);
-            let event = if overflow {
+            let mut event = if overflow {
                 Err(ApiError::Stream(
                     "sampling response exceeded event buffer limit".to_owned(),
                 ))
             } else {
                 event
             };
+            delivery.record_terminal_api_usage(&mut event).await;
             let event = match event {
                 Ok(ResponseEvent::OutputItemDone(mut item)) => {
                     provider.normalize_completed_output_item(&mut item);
@@ -3513,6 +3546,9 @@ where
                         feedback_tags!(last_model_request_id = upstream_request_id);
                     }
                     let mapped = provider.map_api_error(err);
+                    if !overflow {
+                        delivery.settle_api_error(&mapped).await;
+                    }
                     // Terminal response output is trace evidence. Only streamed done items
                     // belong to the continuation cache or reach tool dispatch.
                     let completed_item_count = items_added.len();
@@ -3546,6 +3582,8 @@ where
             };
             let terminal = matches!(&event, Ok(ResponseEvent::Completed { .. }) | Err(_));
             if !delivery.send_or_hold(event, &tx_event).await {
+                drop(api_stream);
+                delivery.settle_undelivered_api_usage().await;
                 if !terminal {
                     inference_trace_attempt.record_cancelled(
                         STREAM_DROPPED_REASON,
@@ -3556,9 +3594,13 @@ where
                 return;
             }
             if overflow {
+                drop(api_stream);
+                delivery.settle_missing_api_usage().await;
                 return;
             }
         }
+        drop(api_stream);
+        delivery.settle_missing_api_usage().await;
         inference_trace_attempt.record_failed(
             "stream closed before response.completed",
             upstream_request_id,

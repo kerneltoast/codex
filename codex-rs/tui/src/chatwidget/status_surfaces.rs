@@ -487,10 +487,17 @@ impl ChatWidget {
             .status_line
             .clone()
             .unwrap_or_else(|| {
-                DEFAULT_STATUS_LINE_ITEMS
+                let mut items: Vec<_> = DEFAULT_STATUS_LINE_ITEMS
                     .iter()
                     .map(ToString::to_string)
-                    .collect()
+                    .collect();
+                if self.api_token_cost.is_some()
+                    || self.api_cost_tree.is_some()
+                    || self.temporary_api_cost.is_some()
+                {
+                    items.push(StatusLineItem::ApiTokenCost.to_string());
+                }
+                items
             })
     }
 
@@ -919,6 +926,10 @@ impl ChatWidget {
             StatusLineItem::EstimatedThreadCost => self
                 .status_line_thread_cost_micros()
                 .and_then(format_estimated_usd_micros),
+            StatusLineItem::ApiTokenCost => crate::status::format_api_token_cost(
+                self.api_token_cost.as_ref(),
+                self.displayed_cost_tree().as_deref(),
+            ),
             StatusLineItem::SessionId => self.thread_id.map(|id| id.to_string()),
             StatusLineItem::FastMode => Some(
                 self.processing_tier_display_name()
@@ -982,6 +993,7 @@ impl ChatWidget {
             StatusSurfacePreviewItem::TotalOutputTokens => StatusLineItem::TotalOutputTokens,
             StatusSurfacePreviewItem::ThreadCredits => StatusLineItem::ThreadCredits,
             StatusSurfacePreviewItem::EstimatedThreadCost => StatusLineItem::EstimatedThreadCost,
+            StatusSurfacePreviewItem::ApiTokenCost => StatusLineItem::ApiTokenCost,
             StatusSurfacePreviewItem::SessionId => StatusLineItem::SessionId,
             StatusSurfacePreviewItem::FastMode => StatusLineItem::FastMode,
             StatusSurfacePreviewItem::Daybreak => StatusLineItem::Daybreak,

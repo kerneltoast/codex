@@ -626,6 +626,9 @@ pub(crate) struct ChatWidget {
     #[cfg(any(target_os = "windows", test))]
     pub(crate) windows_sandbox_elevated_setup_complete: bool,
     token_info: Option<TokenUsageInfo>,
+    api_token_cost: Option<codex_protocol::ApiTokenCost>,
+    api_cost_tree: Option<codex_protocol::ApiCostTree>,
+    temporary_api_cost: Option<codex_protocol::ApiTokenCost>,
     token_usage_pending: bool,
     // ChatGPT limits are shared across chats. Gateway spend belongs to this widget's thread.
     rate_limit_snapshots_by_limit_id: BTreeMap<String, RateLimitSnapshotDisplay>,
@@ -1235,7 +1238,12 @@ impl ChatWidget {
 
     fn sync_context_window_visibility(&mut self) {
         let hidden = self.read_only_history || self.token_usage_pending;
-        let hidden = hidden || self.dot_room.is_some();
+        let hidden = hidden
+            || self.dot_room.is_some()
+            || self
+                .token_info
+                .as_ref()
+                .is_some_and(|info| info.context_usage().is_none());
         self.bottom_pane.set_context_window_hidden(hidden);
     }
 
@@ -1254,22 +1262,21 @@ impl ChatWidget {
 
     fn apply_token_info(&mut self, info: TokenUsageInfo) {
         self.token_usage_pending = false;
-        self.sync_context_window_visibility();
         let percent = self.context_remaining_percent(&info);
         let used_tokens = self.context_used_tokens(&info, percent.is_some());
         self.bottom_pane.set_context_window(percent, used_tokens);
         self.token_info = Some(info);
+        self.sync_context_window_visibility();
     }
 
     fn context_remaining_percent(&self, info: &TokenUsageInfo) -> Option<i64> {
-        info.model_context_window.map(|window| {
-            info.last_token_usage
-                .percent_of_context_window_remaining(window)
-        })
+        let usage = info.context_usage()?;
+        info.model_context_window
+            .map(|window| usage.percent_of_context_window_remaining(window))
     }
 
     fn context_used_tokens(&self, info: &TokenUsageInfo, percent_known: bool) -> Option<i64> {
-        if percent_known {
+        if percent_known || info.context_usage().is_none() {
             return None;
         }
 

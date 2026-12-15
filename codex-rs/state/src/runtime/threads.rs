@@ -134,6 +134,29 @@ WHERE id = ? AND preview = ''
         Ok(result.rows_affected() > 0)
     }
 
+    /// Return direct children and whether each is an attached thread. Limit
+    /// both lookups together so a resume doesn't have to materialize every
+    /// child to find out that the caller's read budget was exceeded.
+    pub async fn list_linked_thread_ids(
+        &self,
+        parent: ThreadId,
+        limit: u32,
+    ) -> anyhow::Result<Vec<(ThreadId, bool)>> {
+        let rows = sqlx::query_as::<_, (String, bool)>(
+            "SELECT child_thread_id, FALSE FROM thread_spawn_edges WHERE parent_thread_id = ?1
+             UNION ALL
+             SELECT id, TRUE FROM threads WHERE attached_thread_parent_id = ?1
+             LIMIT ?2",
+        )
+        .bind(parent.to_string())
+        .bind(i64::from(limit))
+        .fetch_all(self.pool.as_ref())
+        .await?;
+        rows.into_iter()
+            .map(|(id, attached)| Ok((ThreadId::try_from(id)?, attached)))
+            .collect()
+    }
+
     /// List saved threads attached directly to the given parent, including archived threads.
     pub async fn list_attached_thread_ids(
         &self,

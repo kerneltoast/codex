@@ -23,6 +23,7 @@ mod thread_history;
 mod thread_history_materialization;
 mod thread_rollout_resolver;
 mod thread_sections;
+mod token_usage;
 mod unarchive_thread;
 mod update_thread_metadata;
 
@@ -734,6 +735,16 @@ impl ThreadStore for LocalThreadStore {
         params: LoadThreadHistoryParams,
     ) -> ThreadStoreFuture<'_, StoredModelContext> {
         Box::pin(async move { model_context::load_latest_model_context(self, params).await })
+    }
+
+    fn load_compacted_api_usage(
+        &self,
+        thread_id: ThreadId,
+        query: crate::CompactedApiQuery,
+    ) -> ThreadStoreFuture<'_, crate::CompactedApiUsage> {
+        Box::pin(token_usage::load_compacted_api_usage(
+            self, thread_id, query,
+        ))
     }
 
     fn read_original_history(

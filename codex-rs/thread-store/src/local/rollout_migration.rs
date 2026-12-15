@@ -78,7 +78,7 @@ use telemetry::RolloutMigrationTelemetry;
 use telemetry::RolloutMigrationTrigger;
 
 const PROJECTION_BATCH_BYTES: u64 = 256 * 1024;
-const MAX_ROLLOUT_LINE_BYTES: usize = 16 * 1024 * 1024;
+pub(super) const MAX_ROLLOUT_LINE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Shared with blocking workers so cancellation cannot release their file ownership early.
 struct MigrationLocks {

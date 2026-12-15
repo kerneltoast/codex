@@ -89,6 +89,7 @@ pub use crate::route_aware_client_pool::RouteAwareClientPoolError;
 pub use crate::route_aware_client_pool::RouteAwareRequestError;
 pub use crate::transport::ByteStream;
 pub use crate::transport::HttpTransport;
+pub use crate::transport::RequestDispatch;
 pub use crate::transport::ReqwestTransport;
 pub use crate::transport::StreamResponse;
 pub use crate::transport::bounded_response_bytes;

@@ -661,6 +661,7 @@ impl App {
         }
         let reconnecting = app_server.backend_id();
         self.threads.forget_parked_stores(reconnecting);
+        self.finish_backend_helpers(reconnecting);
         // The displayed task was resumed above. Keep offscreen selections pending until those
         // tasks can be resumed from the server too; their old confirmations cannot arrive.
         if let Some(id) = displayed {
@@ -687,13 +688,6 @@ impl App {
         self.reconnect.startup_cloud_losses.clear();
         self.pending_plugin_enabled_writes.clear();
         self.pending_hook_enabled_writes.clear();
-        self.threads
-            .temporary_structured_requests
-            .retain(|thread, _| {
-                registry
-                    .owner(*thread)
-                    .is_some_and(|owner| owner != reconnecting)
-            });
         self.threads
             .pending_thread_titles
             .retain(|(thread, _), cancellation| {

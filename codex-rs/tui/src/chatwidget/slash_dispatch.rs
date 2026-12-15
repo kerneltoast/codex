@@ -614,6 +614,17 @@ impl ChatWidget {
                 crate::app::remote_control::Action::Menu,
             )),
             SlashCommand::Warnings => self.app_event_tx.send(AppEvent::OpenWarnings),
+            SlashCommand::Cost => {
+                let report = crate::status::cost_report(
+                    self.api_token_cost.as_ref(),
+                    self.displayed_cost_tree().as_deref(),
+                    self.temporary_api_cost.as_ref(),
+                    self.has_codex_backend_auth,
+                );
+                let cell = crate::history_cell::PrefixedWrappedHistoryCell::new(report, "• ", "  ");
+                self.app_event_tx
+                    .send(AppEvent::InsertHistoryCell(Box::new(cell)));
+            }
             SlashCommand::Status => {
                 let quota_request = self.rate_limit_source().map(|_| uuid::Uuid::new_v4());
                 self.show_status(quota_request);
@@ -1418,6 +1429,7 @@ impl ChatWidget {
         match cmd {
             SlashCommand::Ide
             | SlashCommand::Status
+            | SlashCommand::Cost
             | SlashCommand::Daemon
             | SlashCommand::Rc
             | SlashCommand::Pwd

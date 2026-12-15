@@ -518,20 +518,13 @@ impl App {
         {
             return;
         }
-        // Hidden helper threads must not enter visible thread routing or overview refreshes.
+        // Hidden helpers mustn't enter visible routing or overview refreshes
         if let ServerNotificationThreadTarget::Thread(thread_id) = target
-            && let Some((_, sender)) = self.threads.temporary_structured_requests.get(&thread_id)
-        {
-            if matches!(
+            && self.route_temporary_notification(
+                app_server_client.backend_id().thread(thread_id),
                 &notification,
-                ServerNotification::ItemCompleted(_) | ServerNotification::TurnCompleted(_)
-            ) && sender.send(notification).is_err()
-            {
-                self.threads
-                    .temporary_structured_requests
-                    .remove(&thread_id);
-            }
-
+            )
+        {
             return;
         }
         self.cancel_stale_tools(app_server_client.backend_id(), &notification);
@@ -943,12 +936,14 @@ impl App {
             // A shared server may deliver a request owned by another client.
             return;
         }
-        if let Some((kind, _)) =
-            thread_id.and_then(|id| self.threads.temporary_structured_requests.get(&id))
-        {
+        if let Some(helper) = thread_id.and_then(|id| {
+            self.threads
+                .temporary_structured_requests
+                .get(&backend_id.thread(id))
+        }) {
             // Managed policy can allow a title turn to ask a question. Keep it on
             // the hidden thread until the structured turn times out, as on desktop.
-            if *kind == crate::temporary_structured_request::TemporaryThreadKind::Title
+            if helper.kind == crate::temporary_structured_request::TemporaryThreadKind::Title
                 && matches!(request, ServerRequest::ToolRequestUserInput { params, .. } if params.is_blocking)
             {
                 return;

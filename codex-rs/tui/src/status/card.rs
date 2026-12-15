@@ -61,6 +61,7 @@ struct StatusContextWindowData {
 
 #[derive(Debug, Clone)]
 pub(crate) struct StatusTokenUsageData {
+    reported: bool,
     total: i64,
     input: i64,
     output: i64,
@@ -136,6 +137,12 @@ impl StatusReport {
     ) {
         self.thread_usage.set_estimate(estimate, plan);
     }
+
+    pub(crate) fn set_api_token_cost(&self, cost: Option<String>) {
+        if let Ok(mut current) = self.api_token_cost.write() {
+            *current = cost;
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -156,6 +163,7 @@ pub(crate) struct StatusReport {
     token_usage: StatusTokenUsageData,
     rate_limit_state: RwLock<StatusRateLimitState>,
     thread_usage: StatusThreadUsage,
+    api_token_cost: RwLock<Option<String>>,
 }
 
 #[cfg(test)]
@@ -336,16 +344,16 @@ impl StatusReport {
         let forked_from = forked_from.map(|id| id.to_string());
         let context_window = token_info.and_then(|info| {
             let window = info.model_context_window?;
+            let usage = info.context_usage()?;
             Some(StatusContextWindowData {
-                percent_remaining: info
-                    .last_token_usage
-                    .percent_of_context_window_remaining(window),
-                tokens_in_context: info.last_token_usage.tokens_in_context_window(),
+                percent_remaining: usage.percent_of_context_window_remaining(window),
+                tokens_in_context: usage.tokens_in_context_window(),
                 window,
             })
         });
 
         let token_usage = StatusTokenUsageData {
+            reported: token_info.is_some() || !total_usage.is_zero(),
             total: total_usage.blended_total(),
             input: total_usage.non_cached_input(),
             output: total_usage.output_tokens,
@@ -381,6 +389,7 @@ impl StatusReport {
             agents_summary,
             rate_limit_state: RwLock::new(rate_limit_state),
             thread_usage,
+            api_token_cost: RwLock::new(None),
         }
     }
 
@@ -802,6 +811,14 @@ impl StatusReport {
         }
         self.collect_rate_limit_labels(&rate_limit_state, &mut seen, &mut labels);
         self.thread_usage.push_labels(&mut labels, &mut seen);
+        let api_token_cost = self
+            .api_token_cost
+            .read()
+            .ok()
+            .and_then(|cost| cost.clone());
+        if api_token_cost.is_some() {
+            push_label(&mut labels, &mut seen, "API token cost");
+        }
 
         // The panel supplies its own gutter and limits long labels to leave room for values.
         let (max_label_width, field_indent) = if tabbed {
@@ -887,11 +904,12 @@ impl StatusReport {
             session.push(formatter.row("Forked from", vec![Span::from(forked_from.clone())]));
         }
 
-        // Hide token usage only for ChatGPT subscribers
-        if !matches!(
-            rate_limit_state.account,
-            Some(StatusAccountDisplay::ChatGpt { .. })
-        ) {
+        if (self.token_usage.reported || api_token_cost.is_none())
+            && !matches!(
+                rate_limit_state.account,
+                Some(StatusAccountDisplay::ChatGpt { .. })
+            )
+        {
             overview.push(formatter.row("Token usage", self.token_usage_spans()));
         }
 
@@ -904,6 +922,9 @@ impl StatusReport {
                 }
             }
             overview.push(formatter.row_with_value("Context window", spans, value));
+        }
+        if let Some(cost) = &api_token_cost {
+            overview.push(formatter.row("API token cost", vec![Span::from(cost.clone())]));
         }
 
         overview.extend(self.rate_limit_rows(&rate_limit_state, available_width, &formatter));

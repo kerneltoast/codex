@@ -10,6 +10,36 @@ use crate::bottom_pane::terminal_title_setup;
 use crate::status::thread_cost_micros;
 
 impl ChatWidget {
+    pub(crate) fn include_temporary_cost(&mut self, cost: codex_protocol::ApiTokenCost) {
+        let temporary = self.temporary_api_cost.get_or_insert_default();
+        if temporary.include(&cost).is_none() {
+            temporary.history_incomplete = true;
+        }
+        self.refresh_status_surfaces();
+    }
+
+    // Ephemeral receipts belong to this view, not to a saved thread or another
+    // subscriber. Rebuild the inclusive total from the server snapshot so a
+    // replay neither loses the contribution nor counts it twice.
+    pub(super) fn displayed_cost_tree(
+        &self,
+    ) -> Option<std::borrow::Cow<'_, codex_protocol::ApiCostTree>> {
+        let Some(temporary) = &self.temporary_api_cost else {
+            return self.api_cost_tree.as_ref().map(std::borrow::Cow::Borrowed);
+        };
+        let mut tree = self
+            .api_cost_tree
+            .clone()
+            .unwrap_or_else(|| codex_protocol::ApiCostTree {
+                total: self.api_token_cost.clone().unwrap_or_default(),
+                ..Default::default()
+            });
+        if tree.total.include(temporary).is_none() {
+            tree.total.history_incomplete = true;
+        }
+        Some(std::borrow::Cow::Owned(tree))
+    }
+
     /// Update the status indicator header and details.
     ///
     /// Passing `None` clears any existing details. Returns whether the visible status indicator
@@ -277,6 +307,10 @@ impl ChatWidget {
             agents_summary,
             quota_request.is_some(),
         ));
+        report.set_api_token_cost(crate::status::format_api_token_cost_detail(
+            self.api_token_cost.as_ref(),
+            self.displayed_cost_tree().as_deref(),
+        ));
         self.dismiss_status_view();
         self.active_status = Arc::downgrade(&report);
         if let Some(request_id) = quota_request {
@@ -415,20 +449,10 @@ impl ChatWidget {
         if self.token_usage_pending {
             return None;
         }
-        let Some(context_window) = self.status_line_context_window_size() else {
-            return self.token_info.is_none().then_some(100);
-        };
-        let default_usage = TokenUsage::default();
-        let usage = self
-            .token_info
-            .as_ref()
-            .map(|info| &info.last_token_usage)
-            .unwrap_or(&default_usage);
-        Some(
-            usage
-                .percent_of_context_window_remaining(context_window)
-                .clamp(0, 100),
-        )
+        match &self.token_info {
+            Some(info) => self.context_remaining_percent(info),
+            None => Some(100),
+        }
     }
 
     pub(super) fn status_line_context_used_percent(&self) -> Option<i64> {

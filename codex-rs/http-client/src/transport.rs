@@ -22,6 +22,7 @@ use futures::stream::BoxStream;
 use http::HeaderMap;
 use http::Method;
 use http::StatusCode;
+use std::sync::Arc;
 use tracing::Level;
 use tracing::enabled;
 use tracing::trace;
@@ -54,9 +55,55 @@ pub trait HttpTransport: Send + Sync {
     ) -> impl std::future::Future<Output = Result<StreamResponse, TransportError>> + Send;
 }
 
+/// Observe POSTs after route and policy checks, before response body I/O. A
+/// dispatch doesn't establish that the server received the request.
+pub trait RequestDispatch: std::fmt::Debug + Send + Sync {
+    fn on_execute(&self, origin: &url::Origin);
+    fn on_stream_origin(&self, origin: &url::Origin);
+    fn on_headers(&self, status: StatusCode, origin: &url::Origin);
+    fn on_not_sent(&self);
+}
+
+tokio::task_local! {
+    // Redirect policy belongs to the shared client. The observer belongs to
+    // just one request, including any redirects reqwest follows itself.
+    static DISPATCH: Arc<dyn RequestDispatch>;
+}
+
+pub(crate) fn redirect(attempt: &reqwest::redirect::Attempt<'_>) {
+    // After a 307 replay, a 303 can come from a different POST origin. The
+    // redirect target identifies the GET, not the preceding POST.
+    if matches!(attempt.status().as_u16(), 301..=303)
+        && let Some(responder) = attempt.previous().last()
+    {
+        let _ = DISPATCH.try_with(|observer| {
+            observer.on_headers(attempt.status(), &responder.origin());
+        });
+    }
+}
+
+pub(crate) async fn execute(
+    client: &reqwest::Client,
+    request: reqwest::Request,
+) -> reqwest::Result<reqwest::Response> {
+    let observer = DISPATCH.try_with(Arc::clone).ok();
+    let Some(observer) = observer.filter(|_| request.method() == Method::POST) else {
+        return client.execute(request).await;
+    };
+    observer.on_execute(&request.url().origin());
+    let result = client.execute(request).await;
+    match &result {
+        Ok(response) => observer.on_headers(response.status(), &response.url().origin()),
+        Err(error) if error.is_connect() || error.is_builder() => observer.on_not_sent(),
+        Err(_) => {}
+    }
+    result
+}
+
 #[derive(Clone, Debug)]
 pub struct ReqwestTransport {
     client: TransportClient,
+    observer: Option<Arc<dyn RequestDispatch>>,
 }
 
 #[derive(Clone, Debug)]
@@ -73,6 +120,7 @@ impl ReqwestTransport {
     pub fn from_http_client(client: HttpClient) -> Self {
         Self {
             client: TransportClient::Fixed(client),
+            observer: None,
         }
     }
 
@@ -80,10 +128,26 @@ impl ReqwestTransport {
     pub fn from_route_aware_client_pool(client: RouteAwareClientPool) -> Self {
         Self {
             client: TransportClient::RouteAware(Box::new(client)),
+            observer: None,
         }
     }
 
+    pub fn observe_dispatch(&mut self, observer: Arc<dyn RequestDispatch>) {
+        self.observer = Some(observer);
+    }
+
     async fn send(&self, req: Request) -> Result<HttpResponse, TransportError> {
+        match &self.observer {
+            Some(observer) if req.method == Method::POST => {
+                DISPATCH
+                    .scope(Arc::clone(observer), self.send_inner(req))
+                    .await
+            }
+            _ => self.send_inner(req).await,
+        }
+    }
+
+    async fn send_inner(&self, req: Request) -> Result<HttpResponse, TransportError> {
         let private = req.has_private_body();
         let prepared = req.prepare_wire_body().map_err(TransportError::Build)?;
 
@@ -189,13 +253,15 @@ fn request_body_for_trace(req: &Request) -> String {
 impl HttpTransport for ReqwestTransport {
     fn without_request_logging(self) -> Self {
         match self.client {
-            TransportClient::Fixed(client) => {
-                Self::from_http_client(client.without_request_logging())
-            }
+            TransportClient::Fixed(client) => Self {
+                client: TransportClient::Fixed(client.without_request_logging()),
+                observer: self.observer,
+            },
             TransportClient::RouteAware(mut pool) => {
                 pool.client_builder.request_logging = crate::client::RequestLogging::Disabled;
                 Self {
                     client: TransportClient::RouteAware(pool),
+                    observer: self.observer,
                 }
             }
         }
@@ -279,6 +345,11 @@ impl HttpTransport for ReqwestTransport {
                 body,
                 retry_after,
             });
+        }
+        // The successful response can come from a different origin even when
+        // reqwest follows redirects without another execute() call.
+        if let Some(observer) = &self.observer {
+            observer.on_stream_origin(&resp.url().origin());
         }
         let bytes = match response_body_limit_bytes {
             Some(max_bytes) => bounded_response_stream(resp, max_bytes)?,

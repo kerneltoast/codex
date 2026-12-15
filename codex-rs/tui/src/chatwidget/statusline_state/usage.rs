@@ -29,6 +29,15 @@ struct Cost {
     total_cost_usd: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     total_credits: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(type = "ApiTokenCost", optional))]
+    api_tokens: Option<codex_protocol::ApiTokenCost>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(type = "ApiCostTree", optional))]
+    api_token_tree: Option<codex_protocol::ApiCostTree>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(type = "ApiTokenCost", optional))]
+    api_temporary: Option<codex_protocol::ApiTokenCost>,
 }
 
 #[derive(Serialize)]
@@ -106,16 +115,25 @@ impl From<&ChatWidget> for Usage {
         let total_cost_usd = chat.status_line_thread_cost_micros().and_then(units);
         let total_credits = chat.status_line_thread_credits_micros().and_then(units);
         Self {
-            cost: (total_cost_usd.is_some() || total_credits.is_some()).then_some(Cost {
+            cost: (total_cost_usd.is_some()
+                || total_credits.is_some()
+                || chat.api_token_cost.is_some()
+                || chat.api_cost_tree.is_some()
+                || chat.temporary_api_cost.is_some())
+            .then_some(Cost {
                 total_cost_usd,
                 total_credits,
+                api_tokens: chat.api_token_cost.clone(),
+                api_token_tree: chat.displayed_cost_tree().map(std::borrow::Cow::into_owned),
+                api_temporary: chat.temporary_api_cost.clone(),
             }),
             context: Context {
                 context_window_size,
                 used_tokens: chat
                     .token_info
                     .as_ref()
-                    .map(|info| info.last_token_usage.tokens_in_context_window()),
+                    .and_then(|info| info.context_usage())
+                    .map(TokenUsage::tokens_in_context_window),
                 used_percentage: context_window_size
                     .and_then(|_| chat.status_line_context_used_percent()),
             },

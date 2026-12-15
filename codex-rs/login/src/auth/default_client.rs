@@ -282,11 +282,47 @@ pub fn create_client_for_route_with_settings(
     redirect_policy: ClientRedirectPolicy,
     settings: Option<Arc<HttpClientReuseKey>>,
 ) -> Result<HttpClient, BuildRouteAwareHttpClientError> {
+    configured_client_for_route(
+        http_client_factory,
+        request_url,
+        route_class,
+        redirect_policy,
+        settings,
+        default_http_client_builder(),
+    )
+}
+
+/// The Responses client outlives the request whose redirects it has to report.
+/// Install the observer hook once, not once per request.
+pub fn create_responses_client(
+    http_client_factory: &HttpClientFactory,
+    request_url: &str,
+    redirect_policy: ClientRedirectPolicy,
+    settings: Option<Arc<HttpClientReuseKey>>,
+) -> Result<HttpClient, BuildRouteAwareHttpClientError> {
+    configured_client_for_route(
+        http_client_factory,
+        request_url,
+        ClientRouteClass::Api,
+        redirect_policy,
+        settings,
+        default_http_client_builder().with_dispatch_tracking(),
+    )
+}
+
+fn configured_client_for_route(
+    http_client_factory: &HttpClientFactory,
+    request_url: &str,
+    route_class: ClientRouteClass,
+    redirect_policy: ClientRedirectPolicy,
+    settings: Option<Arc<HttpClientReuseKey>>,
+    builder: HttpClientBuilder,
+) -> Result<HttpClient, BuildRouteAwareHttpClientError> {
     let legacy_fallback = redirect_policy == ClientRedirectPolicy::Default
         || !http_client_factory.protects_sensitive_headers();
     let builder = match redirect_policy {
-        ClientRedirectPolicy::Default => default_http_client_builder(),
-        ClientRedirectPolicy::Reject => default_http_client_builder().without_redirects(),
+        ClientRedirectPolicy::Default => builder,
+        ClientRedirectPolicy::Reject => builder.without_redirects(),
     };
     let builder = match settings {
         Some(key) => builder.with_reuse_key(key),

@@ -502,10 +502,20 @@ impl ChatWidget {
         self.last_rendered_user_message_display = None;
         self.last_rendered_user_message_client_id = None;
         self.clear_pending_rate_limit_reset_hint();
-        self.set_token_info(/*info*/ None);
+        self.clear_transcript_usage();
         self.bottom_pane.clear_pending_questions();
         self.bottom_pane.set_task_running(/*running*/ false);
         self.refresh_status_surfaces();
+    }
+
+    pub(crate) fn clear_transcript_usage(&mut self) {
+        // A detached pane can still display its cached footer. Reverting to an
+        // empty prefix won't send another usage notification.
+        self.api_token_cost = None;
+        self.api_cost_tree = None;
+        self.temporary_api_cost = None;
+        self.set_token_info(/*info*/ None);
+        self.set_status_line(/*status_line*/ None);
     }
 
     pub(crate) fn emit_prompt_edit_thread_event(&mut self) {

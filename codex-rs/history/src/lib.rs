@@ -7,6 +7,8 @@ pub use heartbeat::UserInputOrigin;
 
 mod compaction_resume_metadata;
 pub use codex_protocol::turn_input::TurnAttribution;
+pub use compaction_resume_metadata::ApiUsageCheckpoint;
+pub use compaction_resume_metadata::CheckpointTurnUsage;
 pub use compaction_resume_metadata::CompactionResumeMetadata;
 pub use compaction_resume_metadata::DynamicToolsSnapshot;
 pub use compaction_resume_metadata::PreviousTurnSettings;
@@ -552,8 +554,18 @@ impl RolloutItem {
 pub struct RolloutEventMetadata {
     /// Last item covered by the context count, or zero for an empty prefix
     pub usage_through_sequence: Option<u64>,
+    pub usage_replay: Option<Box<UsageReplayTarget>>,
     /// Exact audio file identities rejected by the provider for the failed turn.
     pub rejected_audio_file_ids: Vec<String>,
+}
+
+/// A late count can still report spending without replacing the count selected
+/// for replay. A missing turn ID records that decision, unlike an older event
+/// without a replay target.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct UsageReplayTarget {
+    pub thread_id: ThreadId,
+    pub turn_id: Option<String>,
 }
 
 impl Serialize for RolloutItem {

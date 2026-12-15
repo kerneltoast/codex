@@ -4,6 +4,7 @@ use crate::RolloutItem;
 use codex_protocol::ThreadId;
 use codex_protocol::dynamic_tools::DynamicToolSpec;
 use codex_protocol::protocol::MultiAgentVersion;
+use codex_protocol::protocol::TokenUsage;
 use codex_protocol::turn_input::CyberAccessProgram;
 use codex_protocol::turn_input::TurnAttribution;
 use schemars::JsonSchema;
@@ -41,6 +42,29 @@ pub struct CompactionResumeMetadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_attribution: Option<TurnAttribution>,
     pub previous_turn_settings: Option<PreviousTurnSettings>,
+    /// Usage omitted from the paginated resume history
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_usage: Option<Box<ApiUsageCheckpoint>>,
+}
+
+/// The latest receipt can belong to a different turn or predate the discovery
+/// of a gap in the thread's usage history.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ApiUsageCheckpoint {
+    pub thread_id: ThreadId,
+    pub history_incomplete: bool,
+    /// Turn to notify if no count follows the checkpoint
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay_turn_id: Option<String>,
+    /// Observed subtotal for the regular turn installing this checkpoint. A
+    /// local reset has no such turn and can't start another model request.
+    pub regular_turn: Option<CheckpointTurnUsage>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct CheckpointTurnUsage {
+    pub turn_id: String,
+    pub usage: TokenUsage,
 }
 
 /// A fork can contain checkpoints belonging to another thread.

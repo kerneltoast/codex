@@ -1161,10 +1161,11 @@ async fn title_helper_conflict_preserves_existing_owner() -> color_eyre::Result<
     let helper = hidden.session.thread_id;
     let foreign = crate::backend_id::BackendId::new();
     assert!(app.backend_registry.observe(foreign, helper));
-    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
-    app.threads
-        .temporary_structured_requests
-        .insert(helper, (TemporaryThreadKind::Title, sender));
+    let mut receiver = app.register_temporary_request(
+        foreign.thread(ThreadId::new()),
+        helper,
+        TemporaryThreadKind::Title,
+    );
     let origin = source.request_handle();
     app.on_thread_title_started(
         &mut source,

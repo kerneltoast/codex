@@ -2391,6 +2391,15 @@ pub struct RawResponseCompletedNotification {
 pub struct ResponseUsageMetadata {
     pub amount: Option<String>,
     pub metadata: Option<JsonValue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub response_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub service_tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub api_cost: Option<codex_protocol::ApiResponseCost>,
 }
 
 impl From<codex_protocol::ResponseUsageMetadata> for ResponseUsageMetadata {
@@ -2398,6 +2407,9 @@ impl From<codex_protocol::ResponseUsageMetadata> for ResponseUsageMetadata {
         Self {
             amount: value.amount,
             metadata: value.metadata,
+            response_model: value.response_model,
+            service_tier: value.service_tier,
+            api_cost: value.api_cost,
         }
     }
 }
@@ -2411,6 +2423,19 @@ pub struct ThreadTokenUsage {
     // TODO(aibrahim): make this not optional
     #[ts(type = "number | null")]
     pub model_context_window: Option<i64>,
+    /// Own-thread API token estimates; child threads have separate records
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub api_cost: Option<codex_protocol::ApiTokenCost>,
+    /// Already includes apiCost. Don't add the two estimates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub api_cost_tree: Option<codex_protocol::ApiCostTree>,
+    /// Whether this price update includes token counts. If false, the required
+    /// breakdowns contain zeros even though usage wasn't measured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub counts_available: Option<bool>,
 }
 
 impl From<CoreTokenUsageInfo> for ThreadTokenUsage {
@@ -2419,7 +2444,58 @@ impl From<CoreTokenUsageInfo> for ThreadTokenUsage {
             total: value.total_token_usage.into(),
             last: value.last_token_usage.into(),
             model_context_window: value.model_context_window,
+            api_cost: None,
+            api_cost_tree: None,
+            counts_available: None,
         }
+    }
+}
+
+impl ThreadTokenUsage {
+    pub fn has_token_counts(&self) -> bool {
+        if let Some(available) = self.counts_available {
+            return available;
+        }
+        // Older servers didn't distinguish a price alone from a measured zero
+        // without a context window. Preserve any earlier count in that case.
+        let empty = TokenUsageBreakdown::from(CoreTokenUsage::default());
+        (self.api_cost.is_none() && self.api_cost_tree.is_none())
+            || self.model_context_window.is_some()
+            || self.total != empty
+            || self.last != empty
+    }
+
+    /// A disconnected API request may have a cost gap before any token counts exist
+    pub fn with_api_cost(
+        info: Option<CoreTokenUsageInfo>,
+        api_cost: Option<codex_protocol::ApiTokenCost>,
+    ) -> Option<Self> {
+        Self::with_api_cost_tree(info, api_cost, None)
+    }
+
+    pub fn with_api_cost_tree(
+        info: Option<CoreTokenUsageInfo>,
+        api_cost: Option<codex_protocol::ApiTokenCost>,
+        tree: Option<codex_protocol::ApiCostTree>,
+    ) -> Option<Self> {
+        if info.is_none() && api_cost.is_none() && tree.is_none() {
+            return None;
+        }
+        let measured = info.is_some();
+        let mut usage = info.map(Self::from).unwrap_or_else(|| Self {
+            total: CoreTokenUsage::default().into(),
+            last: CoreTokenUsage::default().into(),
+            model_context_window: None,
+            api_cost: None,
+            api_cost_tree: None,
+            counts_available: None,
+        });
+        if api_cost.is_some() || tree.is_some() {
+            usage.counts_available = Some(measured);
+        }
+        usage.api_cost = api_cost;
+        usage.api_cost_tree = tree;
+        Some(usage)
     }
 }
 
