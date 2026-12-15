@@ -108,11 +108,10 @@ impl ClientTracker {
             if self
                 .clients
                 .get(&client_key)
-                .is_some_and(|client| client.connection_id != connection_id)
+                .is_some_and(|client| client.connection_id == connection_id)
             {
-                continue;
+                return Some(client_key);
             }
-            return Some(client_key);
         }
         futures::future::pending().await
     }
