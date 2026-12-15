@@ -2694,6 +2694,7 @@ dependencies = [
  "codex-config",
  "codex-core",
  "codex-core-plugins",
+ "codex-diagnostics",
  "codex-exec",
  "codex-exec-server",
  "codex-exec-server-cli",
@@ -3332,8 +3333,24 @@ dependencies = [
 name = "codex-diagnostics"
 version = "0.0.0"
 dependencies = [
+ "anyhow",
+ "chrono",
+ "codex-build-info",
+ "codex-state",
+ "codex-utils-absolute-path",
+ "flate2",
  "libc",
  "pretty_assertions",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
+ "tar",
+ "tempfile",
+ "tokio",
+ "toml 0.9.11+spec-1.1.0",
+ "tracing",
+ "walkdir",
+ "zstd 0.13.3",
 ]
 
 [[package]]

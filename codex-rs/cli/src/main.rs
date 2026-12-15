@@ -56,6 +56,7 @@ mod daemon_install;
 mod daemon_telemetry;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 mod desktop_app;
+mod diagnostics_cmd;
 mod doctor;
 #[cfg(test)]
 #[path = "exec_args_tests.rs"]
@@ -193,6 +194,9 @@ enum Subcommand {
 
     /// Diagnose local Codex installation, config, auth, and runtime health.
     Doctor(DoctorCommand),
+
+    /// Inspect build identity or export bounded session diagnostics
+    Diagnostics(diagnostics_cmd::DiagnosticsCommand),
 
     /// Run commands within a Codex-provided sandbox.
     Sandbox(SandboxCommand),
@@ -1900,6 +1904,14 @@ async fn dispatch_cli(
             )
             .await?;
         }
+        Some(Subcommand::Diagnostics(command)) => {
+            reject_remote_mode_for_subcommand(
+                root_remote.as_deref(),
+                root_remote_auth_token_env.as_deref(),
+                "diagnostics",
+            )?;
+            diagnostics_cmd::run(command).await?;
+        }
         Some(Subcommand::Sandbox(SandboxCommand {
             host: mut sandbox_cli,
             subcommand,
@@ -2519,6 +2531,7 @@ fn unsupported_subcommand_name_for_strict_config(
         Some(Subcommand::Logout(_)) => Some("logout"),
         Some(Subcommand::Completion(_)) => Some("completion"),
         Some(Subcommand::Update) => Some("update"),
+        Some(Subcommand::Diagnostics(_)) => Some("diagnostics"),
         Some(Subcommand::Sandbox(_)) => Some("sandbox"),
         Some(Subcommand::Debug(_)) => Some("debug"),
         Some(Subcommand::Execpolicy(_)) => Some("execpolicy"),

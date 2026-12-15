@@ -12,8 +12,40 @@ doctest = false
 [lints]
 workspace = true
 
+[features]
+export = [
+    "dep:anyhow",
+    "dep:codex-state",
+    "dep:codex-utils-absolute-path",
+    "dep:flate2",
+    "dep:sha2",
+    "dep:sqlx",
+    "dep:tar",
+    "dep:tempfile",
+    "dep:toml",
+    "dep:walkdir",
+    "dep:zstd",
+]
+
 [dependencies]
+anyhow = { workspace = true, optional = true }
+chrono = { workspace = true }
+codex-build-info = { workspace = true }
+codex-state = { workspace = true, optional = true }
+codex-utils-absolute-path = { workspace = true, optional = true }
+flate2 = { workspace = true, optional = true }
 libc = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true, optional = true }
+sqlx = { workspace = true, optional = true }
+tar = { workspace = true, optional = true }
+tempfile = { workspace = true, optional = true }
+toml = { workspace = true, optional = true }
+tracing = { workspace = true }
+walkdir = { workspace = true, optional = true }
+zstd = { workspace = true, optional = true }
 
 [dev-dependencies]
 pretty_assertions = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

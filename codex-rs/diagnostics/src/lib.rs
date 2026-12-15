@@ -3,6 +3,10 @@ use std::sync::Once;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
+#[cfg(feature = "export")]
+pub mod export;
+pub mod harness;
+
 static GAUGES: Mutex<Vec<&'static Gauge>> = Mutex::new(Vec::new());
 
 /// A process-wide gauge that registers itself the first time it is used.
