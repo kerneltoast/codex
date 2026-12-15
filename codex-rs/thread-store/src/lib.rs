@@ -38,6 +38,7 @@ pub use live_thread::LiveThread;
 pub use live_thread::LiveThreadInitGuard;
 pub use local::LocalThreadStore;
 pub use local::LocalThreadStoreConfig;
+pub use local::PageCursors;
 pub use local::RolloutMigrationFailureReason;
 pub use local::RolloutMigrationMode;
 pub use local::RolloutMigrationOptions;

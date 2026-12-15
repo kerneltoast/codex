@@ -606,6 +606,9 @@ pub struct ThreadHistoryHead {
 /// A page of stored turns.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TurnPage {
+    /// Boundaries for shortening this page before serialization
+    #[serde(skip)]
+    pub cursors: Option<crate::PageCursors>,
     /// Turns returned for this page.
     pub turns: Vec<StoredTurn>,
     /// Opaque revision of the persisted items across this thread, when known for this page.
@@ -682,6 +685,9 @@ pub struct StoredThreadItem {
 /// A page of persisted items within a thread, optionally filtered to a turn.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ItemPage {
+    /// Boundaries for shortening this page before serialization
+    #[serde(skip)]
+    pub cursors: Option<crate::PageCursors>,
     /// Items returned for this page.
     pub items: Vec<StoredThreadItem>,
     /// Opaque cursor to continue listing.

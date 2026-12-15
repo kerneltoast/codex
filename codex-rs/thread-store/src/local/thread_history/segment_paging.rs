@@ -31,8 +31,37 @@ use crate::ThreadStoreResult;
 
 pub(super) struct SegmentPage<T> {
     pub rows: Vec<T>,
+    pub cursors: PageCursors,
     pub next_cursor: Option<String>,
     pub backwards_cursor: Option<String>,
+}
+
+/// Retain the selected ordinals so callers can shorten a page after rendering
+/// it without querying a potentially different set of rows.
+#[derive(Clone, Debug)]
+pub struct PageCursors {
+    thread_id: ThreadId,
+    scope: CursorScope,
+    ordinals: Vec<i64>,
+}
+
+impl PageCursors {
+    /// Return the exclusive continuation for a nonempty prefix of this page
+    pub fn after_prefix(&self, count: usize) -> ThreadStoreResult<String> {
+        let ordinal = self
+            .ordinals
+            .get(..count)
+            .and_then(|rows| rows.last())
+            .ok_or_else(|| ThreadStoreError::InvalidRequest {
+                message: "invalid history page prefix".to_owned(),
+            })?;
+        serialize_cursor(
+            self.thread_id,
+            self.scope.clone(),
+            *ordinal,
+            /*include_anchor*/ false,
+        )
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -659,21 +688,19 @@ fn finish_page<T: HasPosition>(
             )
         })
         .transpose()?;
-    let next_cursor = if has_more {
-        rows.last()
-            .map(|row| {
-                serialize_cursor(
-                    requested_thread_id,
-                    scope,
-                    row.position().rollout_ordinal,
-                    /*include_anchor*/ false,
-                )
-            })
-            .transpose()?
-    } else {
-        None
+    let cursors = PageCursors {
+        thread_id: requested_thread_id,
+        scope,
+        ordinals: rows
+            .iter()
+            .map(|row| row.position().rollout_ordinal)
+            .collect(),
     };
+    let next_cursor = has_more
+        .then(|| cursors.after_prefix(rows.len()))
+        .transpose()?;
     Ok(SegmentPage {
+        cursors,
         rows,
         next_cursor,
         backwards_cursor,

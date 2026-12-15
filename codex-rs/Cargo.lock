@@ -2242,6 +2242,7 @@ dependencies = [
  "codex-utils-path-uri",
  "codex-utils-process",
  "codex-utils-pty",
+ "codex-utils-string",
  "codex-web-search-extension",
  "codex-websocket-auth",
  "codex-windows-sandbox",

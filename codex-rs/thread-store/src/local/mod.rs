@@ -26,6 +26,7 @@ mod thread_sections;
 mod unarchive_thread;
 mod update_thread_metadata;
 
+pub use thread_history::PageCursors;
 pub use thread_history::turn_sources::TurnChange;
 
 #[cfg(test)]

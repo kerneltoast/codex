@@ -30,7 +30,7 @@ use crate::TurnPage;
 #[path = "read_tests.rs"]
 mod tests;
 
-#[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub(super) enum CursorScope {
     Turns,
@@ -200,6 +200,7 @@ pub(in crate::local) async fn list_turns(
         items_revision,
         next_cursor: page.next_cursor,
         backwards_cursor: page.backwards_cursor,
+        cursors: Some(page.cursors),
     })
 }
 
@@ -240,6 +241,7 @@ pub(in crate::local) async fn list_items(
         items: page.rows.into_iter().map(|row| row.item).collect(),
         next_cursor: page.next_cursor,
         backwards_cursor: page.backwards_cursor,
+        cursors: Some(page.cursors),
     })
 }
 

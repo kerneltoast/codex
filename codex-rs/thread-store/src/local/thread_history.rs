@@ -20,6 +20,7 @@ mod realtime;
 mod realtime_stream;
 mod search;
 mod segment_paging;
+pub use segment_paging::PageCursors;
 mod turn_lookup;
 pub(super) mod turn_sources;
 

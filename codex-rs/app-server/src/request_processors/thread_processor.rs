@@ -3807,7 +3807,7 @@ impl ThreadRequestProcessor {
             TurnItemsView::Summary => StoredTurnItemsView::Summary,
             TurnItemsView::Full => StoredTurnItemsView::NotLoaded,
         };
-        let params = StoreListTurnsParams {
+        let list_params = StoreListTurnsParams {
             thread_id,
             include_archived: true,
             cursor,
@@ -3820,14 +3820,16 @@ impl ThreadRequestProcessor {
             .filter(|_| experimental_api_enabled && items_view == TurnItemsView::Summary);
         let page = if let Some(store) = metadata_store {
             store
-                .list_turns_with_sources(params, /*turn_id*/ None)
+                .list_turns_with_sources(list_params, /*turn_id*/ None)
                 .await
         } else {
-            self.thread_store.list_turns(params).await
+            self.thread_store.list_turns(list_params).await
         }
         .map_err(paginated_history_list_error)?;
         let mut cache = self.turn_cache.open_reader(&page.turns).await;
         let mut turns = Vec::with_capacity(page.turns.len());
+        let mut page_bytes = 0usize;
+        let mut over_budget = false;
         for turn in page.turns {
             let metadata = TurnCache::records(
                 cache.as_deref_mut(),
@@ -3843,9 +3845,21 @@ impl ThreadRequestProcessor {
                     .paginated_turn_full_items(thread_id, turn.id.as_str())
                     .await?;
             }
-            turns.push(ThreadTurnsListTurn { turn, metadata });
+            let turn = ThreadTurnsListTurn { turn, metadata };
+            page_bytes = page_bytes.saturating_add(history_page_entry_bytes(&turn));
+            if !turns.is_empty() && page_bytes > THREAD_HISTORY_PAGE_MAX_BYTES {
+                over_budget = true;
+                break;
+            }
+            turns.push(turn);
         }
         drop(cache);
+        let backwards_cursor = page.backwards_cursor;
+        let next_cursor = if over_budget {
+            Some(history_page_prefix_cursor(page.cursors, turns.len())?)
+        } else {
+            page.next_cursor
+        };
         let loaded_thread = self.thread_manager.get_thread(thread_id).await.ok();
         let has_live_running_thread = match loaded_thread.as_ref() {
             Some(thread) => matches!(thread.agent_status().await, AgentStatus::Running),
@@ -3863,8 +3877,8 @@ impl ThreadRequestProcessor {
             items_revision: page
                 .items_revision
                 .filter(|_| items_view == TurnItemsView::NotLoaded || metadata_store.is_some()),
-            next_cursor: page.next_cursor,
-            backwards_cursor: page.backwards_cursor,
+            next_cursor,
+            backwards_cursor,
         })
     }
 
@@ -4026,41 +4040,51 @@ impl ThreadRequestProcessor {
             .map(|value| value as usize)
             .unwrap_or(THREAD_ITEMS_DEFAULT_LIMIT)
             .clamp(1, THREAD_ITEMS_MAX_LIMIT);
+        let list_params = StoreListItemsParams {
+            item_ids: None,
+            thread_id,
+            turn_id,
+            include_archived: true,
+            position,
+            page_size,
+            sort_direction: match sort_direction.unwrap_or(SortDirection::Asc) {
+                SortDirection::Asc => StoreSortDirection::Asc,
+                SortDirection::Desc => StoreSortDirection::Desc,
+            },
+            sort_key: StoreItemSortKey::CreatedAtOrdinal,
+            after_updated_at_ordinal: None,
+            before_updated_at_ordinal: None,
+        };
+        let list_error = |err: ThreadStoreError| match err {
+            ThreadStoreError::InvalidRequest { message } if has_anchor => invalid_params(message),
+            ThreadStoreError::InvalidRequest { message } => invalid_request(message),
+            ThreadStoreError::Unsupported { .. } => {
+                method_not_found("thread/items/list is not supported yet")
+            }
+            ThreadStoreError::ThreadNotFound { thread_id } => {
+                invalid_request(format!("no rollout found for thread id {thread_id}"))
+            }
+            err => internal_error(format!("failed to list thread items: {err}")),
+        };
         let page = self
             .thread_store
-            .list_items(StoreListItemsParams {
-                item_ids: None,
-                thread_id,
-                turn_id,
-                include_archived: true,
-                position,
-                page_size,
-                sort_direction: match sort_direction.unwrap_or(SortDirection::Asc) {
-                    SortDirection::Asc => StoreSortDirection::Asc,
-                    SortDirection::Desc => StoreSortDirection::Desc,
-                },
-                sort_key: StoreItemSortKey::CreatedAtOrdinal,
-                after_updated_at_ordinal: None,
-                before_updated_at_ordinal: None,
-            })
+            .list_items(list_params)
             .await
-            .map_err(|err| match err {
-                ThreadStoreError::InvalidRequest { message } if has_anchor => {
-                    invalid_params(message)
-                }
-                ThreadStoreError::InvalidRequest { message } => invalid_request(message),
-                ThreadStoreError::Unsupported { .. } => {
-                    method_not_found("thread/items/list is not supported yet")
-                }
-                ThreadStoreError::ThreadNotFound { thread_id } => {
-                    invalid_request(format!("no rollout found for thread id {thread_id}"))
-                }
-                err => internal_error(format!("failed to list thread items: {err}")),
-            })?;
+            .map_err(list_error)?;
+        let mut data = stored_thread_items_to_entries(page.items, defer_output.as_ref())?;
+        let items_within_budget = history_page_entries_within_budget(&data);
+        let backwards_cursor = page.backwards_cursor;
+        let next_cursor = if items_within_budget < data.len() {
+            data.truncate(items_within_budget);
+            Some(history_page_prefix_cursor(page.cursors, data.len())?)
+        } else {
+            page.next_cursor
+        };
+
         Ok(ThreadItemsListResponse {
-            data: stored_thread_items_to_entries(page.items, defer_output.as_ref())?,
-            next_cursor: page.next_cursor,
-            backwards_cursor: page.backwards_cursor,
+            data,
+            next_cursor,
+            backwards_cursor,
         })
     }
 
@@ -6562,8 +6586,45 @@ const THREAD_TURNS_DEFAULT_LIMIT: usize = 25;
 const THREAD_TURNS_MAX_LIMIT: usize = 100;
 const THREAD_ITEMS_DEFAULT_LIMIT: usize = 25;
 pub(super) const THREAD_ITEMS_MAX_LIMIT: usize = 100;
+// Page limits count turns and items, but one turn of a long autonomous run can
+// hold thousands of items. Also cap the bytes in a page, so that a long history
+// takes more requests instead of one reply that is too large for a remote
+// client to receive.
+const THREAD_HISTORY_PAGE_MAX_BYTES: usize = 4 * 1024 * 1024;
 const THREAD_SEARCH_OCCURRENCES_DEFAULT_LIMIT: usize = 50;
 const THREAD_SEARCH_OCCURRENCES_MAX_LIMIT: usize = 250;
+
+fn history_page_prefix_cursor(
+    cursors: Option<codex_thread_store::PageCursors>,
+    count: usize,
+) -> Result<String, JSONRPCErrorError> {
+    cursors
+        .ok_or_else(|| internal_error("history page positions are unavailable".to_owned()))?
+        .after_prefix(count)
+        .map_err(paginated_history_list_error)
+}
+
+fn history_page_entry_bytes(entry: &impl serde::Serialize) -> usize {
+    // A single item can be larger than the entire page budget
+    codex_utils_string::serialized_json_bytes(entry).unwrap_or(usize::MAX)
+}
+
+// Count how many leading entries fit within one history page, which is always
+// at least one so that paging makes progress.
+fn history_page_entries_within_budget<'a, T: serde::Serialize + 'a>(
+    entries: impl IntoIterator<Item = &'a T>,
+) -> usize {
+    let mut page_bytes = 0usize;
+    let mut count = 0;
+    for entry in entries {
+        page_bytes = page_bytes.saturating_add(history_page_entry_bytes(entry));
+        if count > 0 && page_bytes > THREAD_HISTORY_PAGE_MAX_BYTES {
+            break;
+        }
+        count += 1;
+    }
+    count
+}
 
 pub(super) fn thread_turns_page_size(limit: Option<u32>) -> usize {
     limit
@@ -6669,8 +6730,14 @@ fn paginate_thread_turns(
         }
     }
 
-    let more_turns_available = keyed_turns.len() > page_size;
+    let mut more_turns_available = keyed_turns.len() > page_size;
     keyed_turns.truncate(page_size);
+    let turns_within_budget =
+        history_page_entries_within_budget(keyed_turns.iter().map(|(_, turn)| turn));
+    if turns_within_budget < keyed_turns.len() {
+        keyed_turns.truncate(turns_within_budget);
+        more_turns_available = true;
+    }
     let backwards_cursor = keyed_turns
         .first()
         .map(|(_, turn)| serialize_thread_turns_cursor(&turn.id, /*include_anchor*/ true))
