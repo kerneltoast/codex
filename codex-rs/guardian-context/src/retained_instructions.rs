@@ -35,6 +35,7 @@ pub struct RetainedInstructionItem {
     pub(crate) original_assistant_bytes: usize,
     pub(crate) kind: RetainedInstructionKind,
     pub(crate) source: Option<codex_history::RetainedSource>,
+    pub(crate) diagnostic_origin: Option<crate::DiagnosticOrigin>,
 }
 
 impl std::fmt::Debug for RetainedInstructionItem {
@@ -103,7 +104,8 @@ fn render_retained_instructions(
     let mut assistant_omitted = context.has_omitted_assistant_messages();
     let mut fragments = Vec::new();
     for (order, entry) in source_order_labels(context) {
-        let source = stable_order.then(|| context.source(entry)).flatten();
+        let original_source = context.source(entry);
+        let source = stable_order.then(|| original_source.clone()).flatten();
         let message = match entry {
             RetainedContextEntry::UserMessage(message) => message,
             RetainedContextEntry::VerifiedAnswer(_) => continue,
@@ -122,6 +124,11 @@ fn render_retained_instructions(
                         .len(),
                         content: text,
                         kind: RetainedInstructionKind::AssistantContext,
+                        diagnostic_origin: Some(crate::DiagnosticOrigin::from_retained(
+                            message,
+                            original_source.as_ref(),
+                            "assistant",
+                        )),
                         source,
                     });
                 } else {
@@ -139,6 +146,11 @@ fn render_retained_instructions(
                 original_assistant_bytes: 0,
                 content: text,
                 kind: RetainedInstructionKind::UserInstruction,
+                diagnostic_origin: Some(crate::DiagnosticOrigin::from_retained(
+                    message,
+                    original_source.as_ref(),
+                    "user",
+                )),
                 source,
             });
         } else {
@@ -153,6 +165,7 @@ fn render_retained_instructions(
                 content: USER_OMISSION.to_owned(),
                 kind: RetainedInstructionKind::HostNotice,
                 source: None,
+                diagnostic_origin: None,
             },
         );
     }
@@ -164,6 +177,7 @@ fn render_retained_instructions(
                 content: GuardianRootMessage::IncompleteAssistantContext.render(),
                 kind: RetainedInstructionKind::HostNotice,
                 source: None,
+                diagnostic_origin: None,
             },
         );
     }
@@ -209,6 +223,7 @@ impl SectionContributor for RetainedUserInstructionsSection {
             content: start.to_owned(),
             kind: RetainedInstructionKind::Framing,
             source: None,
+            diagnostic_origin: None,
         }];
         items.extend(rendered);
         items.push(RetainedInstructionItem {
@@ -216,12 +231,14 @@ impl SectionContributor for RetainedUserInstructionsSection {
             content: END.to_owned(),
             kind: RetainedInstructionKind::Framing,
             source: None,
+            diagnostic_origin: None,
         });
         Ok(Some(ContextSection::RetainedUserInstructions { items }))
     }
 }
 
 impl ComposedContext {
+    /// Keeps the bounded originals available to restore after reviewer compaction.
     /// Encrypted MCP calls also need their account details and handling instructions.
     pub fn retained_instructions(&self) -> Self {
         Self {

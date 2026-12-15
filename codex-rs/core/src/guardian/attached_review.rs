@@ -178,6 +178,7 @@ impl AttachedApproval {
             let turn = PreparedVerdictTurn {
                 request,
                 evidence: PendingReviewContext {
+                    replay: None,
                     context: action_context,
                     optional,
                     elastic: config.spawn_config.guardian_sync_elastic_budget.clone(),

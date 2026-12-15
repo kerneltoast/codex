@@ -393,6 +393,7 @@ impl CollectedContext {
                                         Retention::Optional(BudgetPriority::Commentary)
                                     }
                                 },
+                                diagnostic_origin: item.diagnostic_origin,
                                 source: item.source,
                             })
                             .collect(),
@@ -442,6 +443,7 @@ impl CollectedContext {
                                             content: Box::new(ResponseItemEnvelope::new(*message)),
                                             retention: entry.retention,
                                             source: entry.source,
+                                            diagnostic_origin: entry.diagnostic_origin,
                                         }),
                                     },
                                 ));
@@ -473,6 +475,7 @@ impl CollectedContext {
                             content,
                             retention: entry.retention,
                             source: entry.source,
+                            diagnostic_origin: entry.diagnostic_origin,
                         });
                     }
                     items.push(Budgeted::protected(frame.end.to_owned().into()));
@@ -512,6 +515,7 @@ impl CollectedContext {
                     if images.omitted_bytes > 0 {
                         truncations.push(TruncationObservation {
                             source: None,
+                            diagnostic_origin: None,
                             component: "transcript_image",
                             original_bytes: images.omitted_bytes,
                             retained_bytes: 0,
@@ -545,6 +549,7 @@ impl CollectedContext {
                                 protected,
                                 verified_answer,
                                 source,
+                                diagnostic_origin,
                                 retention,
                             } = item;
                             let content = match content {
@@ -571,6 +576,7 @@ impl CollectedContext {
                                 protected,
                                 verified_answer,
                                 source,
+                                diagnostic_origin,
                                 retention,
                             }))
                         })

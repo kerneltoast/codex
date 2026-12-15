@@ -58,6 +58,7 @@ async fn finalization_exports_loss_totals_only_for_accepted_input(window: i64) {
         .into_iter()
         .map(|(original_bytes, retained_bytes)| TruncationObservation {
             source: None,
+            diagnostic_origin: None,
             component: "conversation_transcript",
             original_bytes,
             retained_bytes,
@@ -81,6 +82,7 @@ async fn finalization_exports_loss_totals_only_for_accepted_input(window: i64) {
             optional: Default::default(),
             context,
             elastic: None,
+            replay: None,
         });
     assert_eq!(
         finalize(&session, &step, &mut input, HistoryTruncation::Preserve)
@@ -218,6 +220,7 @@ async fn cancelled_startup_does_not_record_unselected_review_evidence() {
             optional: Default::default(),
             context,
             elastic: None,
+            replay: None,
         });
     session
         .set_session_startup_prewarm(
@@ -279,6 +282,7 @@ async fn feasibility_rejects_required_evidence_inside_the_reserved_margin() {
         .thread_extension_data
         .insert(PendingReviewContext {
             optional: Default::default(),
+            replay: None,
             context,
             elastic: None,
         });
@@ -314,6 +318,7 @@ async fn finalization_overflow_marks_the_reviewer_exhausted() {
             optional: Default::default(),
             context,
             elastic: None,
+            replay: None,
         });
 
     assert!(
@@ -475,6 +480,7 @@ async fn optional_inputs_survive_a_budget_retry(overflow: bool) {
             has_more: false,
         },
         context: required_context("publish to staging".into()),
+        replay: None,
         elastic: None,
     });
     session

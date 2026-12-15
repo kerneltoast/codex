@@ -1,7 +1,6 @@
 //! Captures synchronous evidence once for the common preparation pass.
 //! Reviewer-history token measurement is needed only for captured images.
 
-use codex_guardian_context::ElasticBudgetConfig;
 use codex_guardian_reviewer::GuardianPromptItems;
 use codex_protocol::models::ImageDetail;
 use codex_protocol::models::ImageReference;
@@ -12,48 +11,86 @@ use codex_protocol::openai_models::ModelInfo;
 use codex_protocol::openai_models::ModelOrigin;
 use codex_tools::normalize_output_image_detail;
 use std::borrow::Cow;
+use std::sync::Arc;
+use std::sync::OnceLock;
+use std::sync::Weak;
 use tracing::warn;
 
 use super::super::prompt::GuardianPromptMode;
 use super::super::prompt::GuardianTranscriptHistory;
-use super::super::prompt::collect_guardian_prompt_items_with_parent_turn;
-use super::GuardianReviewSession;
+use super::super::prompt::ReviewPromptSources;
+use super::super::prompt::collect_prompt;
 use super::GuardianReviewSessionParams;
 use crate::context_manager::ContextManager;
 use crate::image_preparation::ImagePreparationMode;
 use crate::image_preparation::resize_image;
+use crate::session::session::Session;
 
+/// Keep the action-time sources until admission, not a second rendered transcript
+pub(crate) struct PendingTranscript {
+    pub(super) params: Weak<GuardianReviewSessionParams>,
+    pub(super) sources: ReviewPromptSources,
+    pub(in crate::guardian) history_version: u64,
+    pub(in crate::guardian) rebuilt_at: Arc<OnceLock<u64>>,
+}
+
+impl PendingTranscript {
+    pub(in crate::guardian) async fn rebuild(
+        &self,
+        reviewer: &Session,
+        model: &CatalogModel,
+        history: &ContextManager,
+    ) -> anyhow::Result<codex_guardian_context::ComposedContext> {
+        let params = self
+            .params
+            .upgrade()
+            .ok_or_else(|| anyhow::anyhow!("Guardian review ended before admission"))?;
+        let parent = params.parent_history.conversation_history_snapshot();
+        let full = build_guardian_prompt_items(
+            &params,
+            &self.sources,
+            reviewer,
+            model,
+            history,
+            GuardianTranscriptHistory::Retained(parent.as_ref()),
+            GuardianPromptMode::Full,
+            /*reviewed_node_repl_evidence_sequence*/ 0,
+        )
+        .await?;
+        let _ = self.rebuilt_at.set(history.history_version());
+        Ok(full.context)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn build_guardian_prompt_items(
     params: &GuardianReviewSessionParams,
-    reviewer: &GuardianReviewSession,
+    sources: &ReviewPromptSources,
+    reviewer: &Session,
     model_info: &CatalogModel,
     reviewer_history: &ContextManager,
     history: GuardianTranscriptHistory<'_>,
     mode: GuardianPromptMode,
     reviewed_node_repl_evidence_sequence: u64,
 ) -> anyhow::Result<GuardianPromptItems> {
-    let selected_tool_names = params
-        .spawn_config
-        .guardian_sync_elastic_budget
-        .as_ref()
-        .map_or(&[][..], ElasticBudgetConfig::selected_exec_tools);
     let select_exec_output = |output: &ResponseItem| {
-        params
-            .parent_session
-            .services
-            .executed_tool_calls
-            .exec_output_matches(output, selected_tool_names)
+        sources
+            .selected_exec
+            .as_ref()
+            .is_some_and(|selected| selected.matches(output))
     };
-    let mut collected = collect_guardian_prompt_items_with_parent_turn(
-        params.parent_session.as_ref(),
+    let mut collected = collect_prompt(
+        sources,
         history,
         Some(&params.parent_context),
         params.reasons.clone(),
         params.request.clone(),
-        (!selected_tool_names.is_empty()).then_some(&select_exec_output),
+        sources
+            .selected_exec
+            .is_some()
+            .then_some(&select_exec_output),
         reviewed_node_repl_evidence_sequence,
-    )
-    .await?;
+    )?;
     collected.profile.transcript_format = params.spawn_config.guardian_transcript_mode;
     let context_window = model_info.resolved_context_window().map(|supported| {
         params
@@ -68,11 +105,11 @@ pub(super) async fn build_guardian_prompt_items(
         context_window.filter(|limit| *limit > 0 && model_info.origin != ModelOrigin::Synthetic);
     let image_mode = ImagePreparationMode::for_model(&params.spawn_config.features, model_info);
     let history_tokens = if context_window.is_some() && collected.sections.has_images() {
-        let base_instructions = reviewer.session.get_base_instructions().await;
+        let base_instructions = reviewer.get_base_instructions().await;
         reviewer_history
             .estimate_token_count_with_base_instructions(&base_instructions)
             .unwrap_or(i64::MAX)
-            .max(reviewer.session.get_total_token_usage().await)
+            .max(reviewer.get_total_token_usage().await)
     } else {
         i64::MAX
     };
@@ -80,7 +117,7 @@ pub(super) async fn build_guardian_prompt_items(
         model_info,
         mode: image_mode,
     };
-    codex_guardian_reviewer::compose_guardian_prompt_with_preparation(
+    let prompt = codex_guardian_reviewer::compose_guardian_prompt_with_preparation(
         collected.sections,
         &collected.profile,
         mode,
@@ -97,7 +134,20 @@ pub(super) async fn build_guardian_prompt_items(
             estimate_tokens: crate::context_manager::estimate_item_token_count,
         },
     )
-    .await
+    .await?;
+    super::super::diagnostics::record_context(
+        &codex_diagnostics::harness::DiagnosticsLog::new(&params.spawn_config.codex_home),
+        serde_json::json!({
+            "stage": "prepared",
+            "thread_id": params.parent_session.thread_id,
+            "turn_id": params.parent_context.turn().sub_id,
+            "action_id": super::super::approval_request::guardian_request_target_item_id(&params.request),
+            "reviewer_thread_id": reviewer.thread_id,
+            "review_history_version": collected.history_version,
+        }),
+        super::super::diagnostics::capture_context(&prompt.context),
+    );
+    Ok(prompt)
 }
 
 struct ReviewImagePreparer<'a> {

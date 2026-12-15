@@ -102,6 +102,10 @@ impl TranscriptRecord {
         &self.text
     }
 
+    pub(crate) fn diagnostic_identity(&self) -> (usize, &'static str) {
+        (self.index, self.author)
+    }
+
     pub(crate) fn format(&self) -> TranscriptFormat {
         self.format
     }

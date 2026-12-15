@@ -6,18 +6,21 @@
 use std::sync::Arc;
 
 use super::ContextManager;
-use crate::compact::is_summary_message;
+use crate::context::CompactionSummary;
 use crate::context::UserGoalUpdate;
-use crate::context::is_contextual_user_fragment;
-use crate::event_mapping::parse_turn_item;
+use crate::context::has_attributed_user_input;
+use crate::context::has_user_provenance;
+use crate::context::is_contextual_user_text;
+use crate::context::is_guardian_context_message;
+use crate::event_mapping::user_message_parts;
 use crate::guardian::GUARDIAN_MAX_ROOT_MESSAGE_TOKENS;
 use crate::guardian::guardian_truncate_text;
 use codex_history::CodexHarnessMetadata;
 use codex_history::ReconciledRetainedContext;
+use codex_history::ResponseItemEnvelope;
 use codex_history::RetainedContext;
 use codex_history::RetainedInputSource;
 use codex_history::RetainedUserMessage;
-use codex_protocol::items::TurnItem;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseItem;
 use codex_utils_string::serialized_json_bytes;
@@ -45,6 +48,42 @@ impl ContextManager {
         })
     }
 
+    pub(crate) fn guardian_user_text(item: &ResponseItem) -> Option<String> {
+        if !crate::context::is_user_authorization_message(item) || is_guardian_context_message(item)
+        {
+            return None;
+        }
+        let text = user_message_parts(item)?
+            .filter_map(|(_, part)| match part {
+                ContentItem::InputText { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<String>();
+        if !has_attributed_user_input(item) && is_contextual_user_text(&text) {
+            return None;
+        }
+        Some(text)
+    }
+
+    pub(crate) fn guardian_backup(&self) -> impl Iterator<Item = &ResponseItemEnvelope> {
+        self.review_history
+            .iter()
+            .flat_map(|history| history.reviewable_items())
+    }
+
+    pub(crate) fn guardian_record_text(item: &ResponseItem) -> Option<String> {
+        let parts = user_message_parts(item)?;
+        Some(
+            parts
+                .filter_map(|(_, part)| match part {
+                    ContentItem::InputText { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+    }
+
     /// Original legacy candidates for request preparation; storage remains independently bounded.
     pub(crate) fn original_legacy_user_messages(
         &self,
@@ -53,19 +92,7 @@ impl ContextManager {
             .into_iter()
             .flatten()
             .filter_map(move |item| {
-                if !crate::context::is_user_authorization_message(item) {
-                    return None;
-                }
-                let Some(TurnItem::UserMessage(message)) = parse_turn_item(item) else {
-                    return None;
-                };
-                let text = message.message();
-                if is_summary_message(&text)
-                    || text.trim_start().starts_with("<user_action>")
-                    || is_contextual_user_fragment(&ContentItem::InputText { text: text.clone() })
-                {
-                    return None;
-                }
+                let text = Self::guardian_user_text(item)?;
                 Some(RetainedUserMessage {
                     phase: None,
                     origin: codex_history::UserInputOrigin::from_message(item),
@@ -105,11 +132,24 @@ impl ContextManager {
                     .as_ref()
                     .is_some_and(|metadata| metadata.inherited_user_message)
             }) {
-                let _ = self.record_retained_message(
+                let captured = self.record_retained_message(
                     &envelope.item,
                     envelope.metadata.as_ref(),
                     RetainedMessageSource::Checkpoint,
                 );
+                // The worker kept the source on the inherited message, not in
+                // its own retained set. Adoption doesn't create a new version
+                // or prove the checkpoint copy is complete.
+                if let Some(mut adopted) = captured
+                    && let Some(source) = envelope
+                        .metadata
+                        .as_ref()
+                        .and_then(|m| m.retained_source.as_ref())
+                    && source.id == adopted.id
+                {
+                    adopted.revision = source.revision.clone();
+                    Arc::make_mut(&mut self.retained_context).restore_source_revision(&adopted);
+                }
             }
         }
     }
@@ -171,13 +211,22 @@ impl ContextManager {
         let is_assistant =
             matches!(item, ResponseItem::Message { role, .. } if role == "assistant");
         if metadata.is_some_and(|metadata| metadata.compaction_output)
-            || (!is_assistant && !crate::context::is_user_authorization_message(item))
+            || CompactionSummary::is_item(item)
+            || (!is_assistant
+                && !crate::context::is_user_authorization_message(item)
+                && !(item.is_user_message() && metadata.is_some_and(|m| m.accepted_user_media)))
         {
             return None;
+        }
+        // A new instruction invalidates an outstanding review even when its
+        // text can't be admitted into the retained evidence.
+        if !is_assistant {
+            self.user_message_revision = self.user_message_revision.saturating_add(1);
         }
         let mut captured = None;
         let inherited = metadata.is_some_and(|metadata| metadata.inherited_user_message);
         if (!inherited || self.retain_inherited_user_messages)
+            && !is_guardian_context_message(item)
             && let ResponseItem::Message {
                 content,
                 phase,
@@ -200,19 +249,28 @@ impl ContextManager {
             complete &= metadata
                 .and_then(|metadata| metadata.retained_source.as_ref())
                 .is_none_or(|source| source.complete);
-            let text = content
-                .iter()
-                .filter_map(|content| match content {
-                    ContentItem::InputText { text } | ContentItem::OutputText { text, .. } => {
-                        Some(text.as_str())
-                    }
-                    _ => {
-                        complete = false;
-                        None
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
+            let text = if let Some(goal) = UserGoalUpdate::message_text(item) {
+                goal.to_owned()
+            } else if !is_assistant && !has_user_provenance(item) {
+                complete &= content
+                    .iter()
+                    .all(|part| matches!(part, ContentItem::InputText { .. }));
+                Self::guardian_record_text(item)?
+            } else {
+                content
+                    .iter()
+                    .filter_map(|content| match content {
+                        ContentItem::InputText { text } | ContentItem::OutputText { text, .. } => {
+                            Some(text.as_str())
+                        }
+                        _ => {
+                            complete = false;
+                            None
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
             let retain_original = if is_assistant {
                 self.retained_context.retains_original_assistant_messages()
             } else {
@@ -241,9 +299,6 @@ impl ContextManager {
             } else {
                 retained.record_user_message(message, metadata.into(), &self.context_ids)
             };
-        }
-        if !is_assistant {
-            self.user_message_revision = self.user_message_revision.saturating_add(1);
         }
         captured
     }

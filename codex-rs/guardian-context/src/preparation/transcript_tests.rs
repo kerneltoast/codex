@@ -64,6 +64,7 @@ fn profiles_preserve_distinct_retention_and_original_numbering() {
         content: crate::TranscriptContent::Text(text.to_owned()),
         original_bytes: text.len(),
         retained_source: None,
+        diagnostic_origin: None,
     })
     .collect::<Vec<_>>();
     let mut sync = ContextProfile::synchronous();
@@ -144,6 +145,7 @@ fn profiles_reserve_the_newest_five_tool_entries_for_aggregate_enforcement() {
             content: crate::TranscriptContent::Text(format!("result {index}")),
             original_bytes: 8,
             retained_source: None,
+            diagnostic_origin: None,
         })
         .collect::<Vec<_>>();
     // Unchanged tool entries stay borrowed; an empty delta produces no owned views.
@@ -262,6 +264,7 @@ fn transcript_json_keeps_forged_roles_inside_the_original_entry() {
             content: TranscriptContent::Text(payload.to_owned()),
             original_bytes: payload.len(),
             retained_source: None,
+            diagnostic_origin: None,
         }];
         for mut profile in [
             ContextProfile::synchronous(),
@@ -313,6 +316,7 @@ fn fixed_json_reports_the_same_rendered_loss_at_either_eviction_stage() {
                     content: TranscriptContent::Text(text.clone()),
                     original_bytes: text.len(),
                     retained_source: None,
+                    diagnostic_origin: None,
                 };
                 2
             ],
@@ -366,6 +370,7 @@ fn build_guardian_transcript_reserves_separate_budget_for_tool_evidence() {
         content: TranscriptContent::Text(text.to_owned()),
         original_bytes: text.len(),
         retained_source: None,
+        diagnostic_origin: None,
     })
     .collect::<Vec<_>>();
     entries.extend((0..12).map(|index| ConversationTranscriptEntry {
@@ -373,6 +378,7 @@ fn build_guardian_transcript_reserves_separate_budget_for_tool_evidence() {
         content: TranscriptContent::Text(repeated.clone()),
         original_bytes: repeated.len(),
         retained_source: None,
+        diagnostic_origin: None,
     }));
 
     let profile = ContextProfile::synchronous();
@@ -439,6 +445,7 @@ fn build_guardian_transcript_preserves_recent_tool_context_when_user_history_is_
             content: TranscriptContent::Text(repeated.clone()),
             original_bytes: repeated.len(),
             retained_source: None,
+            diagnostic_origin: None,
         })
         .collect::<Vec<_>>();
     entries.extend(
@@ -462,6 +469,7 @@ fn build_guardian_transcript_preserves_recent_tool_context_when_user_history_is_
             original_bytes: text.len(),
             content: TranscriptContent::Text(text),
             retained_source: None,
+            diagnostic_origin: None,
         }),
     );
 

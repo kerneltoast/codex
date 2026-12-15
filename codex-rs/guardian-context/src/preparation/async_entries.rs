@@ -22,6 +22,7 @@ pub(super) fn apply(
     let mut record_omission = |component, original_bytes| {
         truncations.push(TruncationObservation {
             source: None,
+            diagnostic_origin: None,
             component,
             original_bytes,
             retained_bytes: 0,

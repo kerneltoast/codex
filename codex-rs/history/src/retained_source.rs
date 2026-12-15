@@ -68,6 +68,25 @@ impl RetainedContext {
         true
     }
 
+    /// Look up the same record before applying a narrower review budget
+    pub fn user_text_at(
+        &self,
+        order: crate::RetainedContextOrder,
+        source: &RetainedSource,
+    ) -> Option<&str> {
+        self.user_messages
+            .iter()
+            .find(|entry| {
+                entry.key() == order
+                    && !entry.value.text.is_empty()
+                    && entry.revision.as_ref() == Some(&source.revision)
+                    && source.id.role == RetainedSourceRole::User
+                    && entry.value.message_id.as_ref() == Some(&source.id.message_id)
+                    && entry.value.turn_id == source.id.turn_id
+            })
+            .map(|entry| entry.value.text.as_str())
+    }
+
     /// Missing legacy revisions or message IDs cannot establish delivery.
     pub fn source(&self, entry: RetainedContextEntry<'_>) -> Option<RetainedSource> {
         let (message, role, entries) = match entry {

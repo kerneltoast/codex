@@ -66,6 +66,7 @@ struct TranscriptEntry {
     // Native replacements need the final framing before their size is known.
     removed_text_bytes: Option<usize>,
     source: Option<codex_history::RetainedSource>,
+    diagnostic_origin: Option<crate::DiagnosticOrigin>,
     tool_priority: BudgetPriority,
 }
 
@@ -229,6 +230,7 @@ impl ContextProfile {
                     retained_bytes,
                     removed_text_bytes,
                     source: retained_source.map(|retained| retained.source.clone()),
+                    diagnostic_origin: entry.diagnostic_origin.clone(),
                     tool_priority: match (&entry.kind, budgeting) {
                         (
                             ConversationTranscriptEntryKind::SelectedExecOutput,
@@ -343,13 +345,14 @@ impl ContextProfile {
                 if self.target == ContextTarget::Async && entry.original_bytes > retained_bytes {
                     truncations.push(TruncationObservation {
                         source: None,
+                        diagnostic_origin: entry.diagnostic_origin.clone(),
                         component,
                         original_bytes: entry.original_bytes,
                         retained_bytes,
                     });
                 }
                 if included[index] {
-                    Some(match entry.kind {
+                    let mut item = match entry.kind {
                         TranscriptEntryKind::User | TranscriptEntryKind::ManualApproval => {
                             if let Some(source) = entry.source {
                                 let mut item = Budgeted::required(entry.content);
@@ -378,7 +381,9 @@ impl ContextProfile {
                         TranscriptEntryKind::Tool => {
                             Budgeted::optional(entry.content, entry.tool_priority)
                         }
-                    })
+                    };
+                    item.diagnostic_origin = entry.diagnostic_origin;
+                    Some(item)
                 } else {
                     None
                 }
@@ -529,6 +534,7 @@ pub(super) fn prepare_heartbeats(
                     )),
                     original_bytes: entry.original_bytes,
                     retained_source: None,
+                    diagnostic_origin: entry.diagnostic_origin.clone(),
                 })
             }
             None => Cow::Borrowed(entry),

@@ -307,7 +307,13 @@ pub fn prepare_root_candidates(
     legacy_candidates: impl IntoIterator<Item = RetainedUserMessage>,
     budgeting: ContextBudgeting,
 ) -> PreparedRootCandidates {
-    let missing_root_instructions = input.missing_root_instructions;
+    // A bounded excerpt can omit a condition on the action. Warn about it
+    // without treating it as a lost record and admitting extra legacy text.
+    let mut missing_root_instructions = input.missing_root_instructions
+        || input
+            .retained_user_sources
+            .iter()
+            .any(|source| !source.complete);
     let mut missing_verified_answers = input.missing_verified_answers;
     // Verified answers stay whole; ordinary root user text keeps its existing cap.
     let mut messages = input
@@ -323,7 +329,9 @@ pub fn prepare_root_candidates(
             let message = if let GuardianRootMessage::User(text) = &candidate.message
                 && budgeting == ContextBudgeting::Fixed
             {
-                GuardianRootMessage::User(crate::truncate_text(text, MAX_ROOT_MESSAGE_TOKENS))
+                let excerpt = crate::truncate_text(text, MAX_ROOT_MESSAGE_TOKENS);
+                missing_root_instructions |= excerpt.len() != text.len();
+                GuardianRootMessage::User(excerpt)
             } else {
                 candidate.message.clone()
             };
@@ -337,7 +345,8 @@ pub fn prepare_root_candidates(
     let legacy_capacity = MAX_ROOT_MESSAGES.saturating_sub(messages.len());
     let mut legacy_messages = VecDeque::new();
     let mut latest_legacy_turn_id = None;
-    if missing_root_instructions && (budgeting == ContextBudgeting::Elastic || legacy_capacity > 0)
+    if input.missing_root_instructions
+        && (budgeting == ContextBudgeting::Elastic || legacy_capacity > 0)
     {
         for candidate in legacy_candidates {
             // ID-less checkpoints identify sources by their stored excerpt, independently

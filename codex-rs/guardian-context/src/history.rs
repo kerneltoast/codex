@@ -5,7 +5,7 @@
 //! Compaction output is excluded, and acceptance order survives parent compaction and resume.
 //! Clones share immutable payloads; eviction changes the generation so readers cannot
 //! reuse an offset into a different retained prefix. Prompt selection remains caller-owned.
-//! Fixed storage bounds entry counts; elastic storage uses byte limits only.
+//! Fixed non-user storage bounds entry counts; user storage uses byte limits only.
 //! Non-user overflow evicts whole entries in chunks to leave room for appends.
 //! User messages retain as much history as their separate limits allow.
 //! Reasoning retains only reviewable fields and provenance, never the parent's ciphertext.
@@ -28,6 +28,7 @@ use codex_protocol::models::executed_tool_call_metadata_bytes;
 use crate::ContextBudgeting;
 use crate::SectionHistory;
 use codex_history::GuardianHistoryCheckpoint;
+use codex_history::GuardianHistoryRetention;
 use codex_history::ResponseItemEnvelope;
 use codex_history::RetainedInputSource;
 
@@ -44,6 +45,7 @@ pub struct TranscriptHistory {
     items: VecDeque<(Arc<ResponseItemEnvelope>, usize)>,
     generation: u64,
     budgeting: ContextBudgeting,
+    retention: GuardianHistoryRetention,
 }
 
 impl std::fmt::Debug for TranscriptHistory {
@@ -110,6 +112,11 @@ impl TranscriptHistory {
             // Measure borrowed content before copying. The parent retains the
             // recording and the review checkpoint retains its position.
             let Some(projection) = audio_projection(envelope, &mut size) else {
+                if item.is_user_message() {
+                    self.retention.oversized_user_messages += 1;
+                } else {
+                    self.retention.oversized_other_items += 1;
+                }
                 return;
             };
             Cow::Owned(projection)
@@ -131,6 +138,7 @@ impl TranscriptHistory {
                 &envelope.metadata,
             );
             if serde_json::to_writer(BoundedSize { ..size }, &fields).is_err() {
+                self.retention.oversized_other_items += 1;
                 return;
             }
             let projection = ResponseItemEnvelope {
@@ -145,12 +153,18 @@ impl TranscriptHistory {
                 metadata: envelope.metadata.clone(),
             };
             if size.measure_envelope(&projection).is_err() {
+                self.retention.oversized_other_items += 1;
                 return;
             }
             Cow::Owned(projection)
         } else if size.measure_envelope(envelope).is_ok() {
             Cow::Borrowed(envelope)
         } else {
+            if item.is_user_message() {
+                self.retention.oversized_user_messages += 1;
+            } else {
+                self.retention.oversized_other_items += 1;
+            }
             if let ResponseItem::Message {
                 id,
                 role,
@@ -187,6 +201,14 @@ impl TranscriptHistory {
                     text.push(item.clone());
                 }
                 if !text.is_empty() {
+                    self.retention.user_messages_reduced_to_text += 1;
+                    let mut metadata = envelope.metadata.clone();
+                    if let Some(source) = metadata
+                        .as_mut()
+                        .and_then(|metadata| metadata.retained_source.as_mut())
+                    {
+                        source.complete = false;
+                    }
                     self.record(&ResponseItemEnvelope {
                         item: ResponseItem::Message {
                             status: None,
@@ -198,7 +220,7 @@ impl TranscriptHistory {
                             internal_chat_message_metadata_passthrough:
                                 internal_chat_message_metadata_passthrough.clone(),
                         },
-                        metadata: envelope.metadata.clone(),
+                        metadata,
                     });
                 }
             }
@@ -214,12 +236,11 @@ impl TranscriptHistory {
             .fold((0, size.bytes), |(count, bytes), (_, size)| {
                 (count + 1, bytes + size)
             });
-        if (self.budgeting == ContextBudgeting::Fixed && count >= MAX_ITEMS_PER_KIND)
+        if (self.budgeting == ContextBudgeting::Fixed && !is_user && count >= MAX_ITEMS_PER_KIND)
             || bytes > MAX_BYTES_PER_KIND
         {
             let retained_count = match (self.budgeting, is_user) {
-                (ContextBudgeting::Elastic, _) => count,
-                (ContextBudgeting::Fixed, true) => MAX_ITEMS_PER_KIND - 1,
+                (ContextBudgeting::Elastic, _) | (_, true) => count,
                 (ContextBudgeting::Fixed, false) => count / NON_USER_RETENTION_DIVISOR,
             };
             let retained_bytes = if self.budgeting == ContextBudgeting::Elastic && !is_user {
@@ -227,17 +248,24 @@ impl TranscriptHistory {
             } else {
                 MAX_BYTES_PER_KIND
             };
+            let mut evicted = 0_u64;
             self.items.retain(|(item, size)| {
                 if item.is_user_message() == is_user
                     && (count > retained_count || bytes > retained_bytes)
                 {
                     count -= 1;
                     bytes -= size;
+                    evicted += 1;
                     false
                 } else {
                     true
                 }
             });
+            if is_user {
+                self.retention.user_messages_evicted += evicted;
+            } else {
+                self.retention.other_items_evicted += evicted;
+            }
             self.generation = self.generation.saturating_add(1);
         }
         self.items
@@ -247,6 +275,10 @@ impl TranscriptHistory {
     /// Replaces evidence after a host history reset; compaction must not call this.
     pub fn reset<'a>(&mut self, items: impl IntoIterator<Item = &'a ResponseItemEnvelope>) {
         self.items.clear();
+        self.retention = GuardianHistoryRetention {
+            prior_coverage_unknown: true,
+            ..Default::default()
+        };
         self.generation = self.generation.saturating_add(1);
         for item in items {
             self.record(item);
@@ -308,6 +340,22 @@ impl TranscriptHistory {
     /// Generation of the retained prefix, independent of parent compaction.
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// Exact retained sizes and omissions during this capture; restored earlier omissions are unknown
+    pub fn retention(&self) -> GuardianHistoryRetention {
+        let mut retention = self.retention;
+        retention.bytes_limit_per_kind = MAX_BYTES_PER_KIND;
+        for (item, bytes) in &self.items {
+            if item.is_user_message() {
+                retention.user_messages += 1;
+                retention.user_bytes += bytes;
+            } else {
+                retention.other_items += 1;
+                retention.other_bytes += bytes;
+            }
+        }
+        retention
     }
 }
 

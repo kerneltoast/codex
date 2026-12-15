@@ -5,6 +5,7 @@
 mod approval_request;
 mod coverage;
 mod decision;
+mod diagnostics;
 mod input_budget;
 mod permissions;
 mod prompt;

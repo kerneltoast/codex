@@ -26,6 +26,9 @@ pub struct GuardianReviewState {
     // The cursor describes evidence admitted before any later reviewer compaction.
     pub transcript_history_version: u64,
     pub transcript_source: Option<GuardianTranscriptSource>,
+    /// Historical originals were omitted from an admitted request in this reviewer lineage.
+    /// This is a conservative warning marker, never authorization or delivery proof.
+    pub historical_evidence_omitted: bool,
     pub last_admitted_node_repl_response_sequence: u64,
     pub pending_node_repl_evidence_admission: Option<PendingNodeReplEvidenceAdmission>,
 }
@@ -49,6 +52,7 @@ pub type GuardianReviewForkSnapshot = ConversationCheckpoint<GuardianReviewHisto
 pub struct GuardianReviewHistory {
     pub initial_history: InitialHistory,
     transcript_source: Option<GuardianTranscriptSource>,
+    historical_evidence_omitted: bool,
     last_admitted_node_repl_response_sequence: u64,
 }
 
@@ -100,6 +104,9 @@ impl GuardianReviewState {
             transcript_source: history
                 .as_ref()
                 .and_then(|history| history.transcript_source),
+            historical_evidence_omitted: history
+                .as_ref()
+                .is_some_and(|history| history.historical_evidence_omitted),
             last_admitted_node_repl_response_sequence: history.as_ref().map_or(0, |history| {
                 history.last_admitted_node_repl_response_sequence
             }),
@@ -132,6 +139,7 @@ impl GuardianReviewState {
         self.conversation.commit_snapshot(GuardianReviewHistory {
             initial_history: InitialHistory::Forked(items),
             transcript_source,
+            historical_evidence_omitted: self.historical_evidence_omitted,
             last_admitted_node_repl_response_sequence,
         });
     }

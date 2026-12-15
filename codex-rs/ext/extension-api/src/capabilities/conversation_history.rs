@@ -89,4 +89,9 @@ pub trait ConversationHistorySnapshot: Send + Sync {
     fn review_history_version(&self) -> u64 {
         self.history_version()
     }
+
+    /// Host retention counters for diagnostics, without message contents or inferred grants
+    fn review_history_retention(&self) -> Option<codex_history::GuardianHistoryRetention> {
+        None
+    }
 }

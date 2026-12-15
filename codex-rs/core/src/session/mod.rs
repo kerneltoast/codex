@@ -4437,8 +4437,8 @@ impl Session {
     fn response_item_from_user_input_with_image_positions(
         input: &[ResolvedUserInput],
     ) -> (ResponseItem, HashMap<usize, usize>) {
-        let (message, image_positions) =
-            ResolvedUserInput::into_message(input, LocalImagePreparation::Defer);
+        let (message, image_positions, sources) =
+            ResolvedUserInput::into_message_with_sources(input, LocalImagePreparation::Defer);
         let mut item = ResponseItem::from(message);
         if let ResponseItem::Message {
             content,
@@ -4448,9 +4448,15 @@ impl Session {
         {
             let content_item_kinds = content
                 .iter()
-                .map(|content| {
+                .zip(&sources)
+                .map(|(content, source)| {
                     ContentItemKind(
                         match content {
+                            ContentItem::InputText { .. }
+                                if source == &ContentItemMetadata::harness() =>
+                            {
+                                crate::context::ATTACHMENT_DESCRIPTION
+                            }
                             ContentItem::InputText { .. } | ContentItem::OutputText { .. } => {
                                 "user.text"
                             }
@@ -4464,7 +4470,7 @@ impl Session {
             *internal_chat_message_metadata_passthrough =
                 Some(InternalChatMessageMetadataPassthrough {
                     content_item_kinds: Some(content_item_kinds),
-                    content_item_metadata: Some(vec![ContentItemMetadata::user(); content.len()]),
+                    content_item_metadata: Some(sources),
                     ..Default::default()
                 });
         }
@@ -4542,7 +4548,7 @@ impl Session {
         }
         let has_user_turn_boundary = items
             .iter()
-            .any(|envelope| crate::context_manager::is_user_turn_boundary(&envelope.item));
+            .any(crate::context_manager::is_instruction_turn_boundary);
         // Prepare settings before publishing review evidence so there is no await
         // between recording the revision and handing the append to the session.
         let prepare_before_recording = realtime.is_some() || self.preserve_review_writes;
@@ -6908,13 +6914,29 @@ impl Session {
                 codex_history::HEARTBEAT_CONTENT_KIND.to_owned(),
             )]);
         }
-        let envelope = ResponseItemEnvelope {
+        let mut envelope = ResponseItemEnvelope {
             item: response_item,
             metadata: metadata.acceptance_order.map(|order| CodexHarnessMetadata {
                 user_input_order: Some(order),
                 ..Default::default()
             }),
         };
+        if metadata.origin.is_user()
+            && input.iter().any(|part| {
+                matches!(
+                    part,
+                    ResolvedUserInput::Image { .. }
+                        | ResolvedUserInput::LocalImage { .. }
+                        | ResolvedUserInput::Audio { .. }
+                        | ResolvedUserInput::LocalAudio { .. }
+                )
+            })
+        {
+            envelope
+                .metadata
+                .get_or_insert_default()
+                .accepted_user_media = true;
+        }
         let record_result = async {
             let (items, images) = self
                 .prepare_input_items(turn_context, model_info, vec![envelope])

@@ -206,6 +206,12 @@ pub struct CodexHarnessMetadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compaction_model_hash: Option<String>,
 
+    /// A submitted attachment can leave only a host notice in the message. Keep
+    /// the turn boundary without attributing that notice to the user or
+    /// treating the text as authorization.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub accepted_user_media: bool,
+
     /// User acceptance or assistant delivery order, independent of queued input recording.
     /// The serialized name is retained for compatibility with saved history.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -615,6 +621,7 @@ pub use sender_user_messages::SenderUserMessages;
 
 pub use reconciled_retained_context::ReconciledRetainedContext;
 pub use retained_context::AcceptedFileAudio;
+pub use retained_context::ConflictingUserSource;
 pub use retained_context::MessageRetention;
 pub use retained_context::RetainedContext;
 pub use retained_context::RetainedContextEntry;
@@ -630,6 +637,7 @@ pub use retained_context::VerifiedQuestionAnswer;
 mod rollout_payload;
 
 pub use guardian_history::GuardianHistoryCheckpoint;
+pub use guardian_history::GuardianHistoryRetention;
 pub use guardian_history::GuardianRetainedOmissions;
 
 #[derive(Clone, Debug, PartialEq)]

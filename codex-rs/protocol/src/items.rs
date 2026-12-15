@@ -17,6 +17,7 @@ use crate::memory_citation::MemoryCitation;
 use crate::models::AudioReference;
 use crate::models::ContentItem;
 use crate::models::ContentItemMetadata;
+use crate::models::ContentItemProvenance;
 use crate::models::FunctionCallOutputBody;
 use crate::models::ImageDetail;
 use crate::models::ImageReference;
@@ -795,6 +796,47 @@ pub fn build_hook_prompt_message(fragments: &[HookPromptFragment]) -> Option<Res
                 content_item_metadata: Some(metadata),
                 ..Default::default()
             }),
+    })
+}
+
+// The live event and rollout readers both recognize the old XML wrapper. A
+// literal from the user isn't a hook. A real continuation can come from a
+// command, an MCP tool, or the host reporting a failed handler.
+pub fn can_contain_hook_prompt(item: &ResponseItem) -> bool {
+    let ResponseItem::Message {
+        role,
+        content,
+        internal_chat_message_metadata_passthrough: metadata,
+        ..
+    } = item
+    else {
+        return false;
+    };
+    if role != "user" {
+        return false;
+    }
+    let Some(meta) = metadata else {
+        return true;
+    };
+    if meta
+        .content_item_kinds
+        .as_ref()
+        .is_some_and(|kinds| kinds.iter().any(|kind| kind.as_str().starts_with("user.")))
+    {
+        return false;
+    }
+    meta.content_item_metadata.as_ref().is_none_or(|sources| {
+        sources.is_empty()
+            || sources.len() == content.len()
+                && sources.iter().all(|part| match part.provenance {
+                    ContentItemProvenance::Unknown
+                    | ContentItemProvenance::Harness { hook: true }
+                    | ContentItemProvenance::Tool { .. } => true,
+                    ContentItemProvenance::Harness { hook: false } => {
+                        meta.content_item_kinds.is_none()
+                    }
+                    _ => false,
+                })
     })
 }
 

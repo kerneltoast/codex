@@ -180,6 +180,7 @@ pub fn render_review_evidence(review: ReviewEvidence<'_>) -> RenderedReviewEvide
         if original_bytes > text.len() {
             truncations.push(TruncationObservation {
                 source: None,
+                diagnostic_origin: None,
                 component,
                 original_bytes,
                 retained_bytes: text.len(),

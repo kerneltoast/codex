@@ -11,6 +11,7 @@ use std::sync::atomic::AtomicBool;
 
 use super::*;
 use crate::guardian::input_budget::CheckpointRecovery;
+use crate::guardian::input_budget::HistoricalEvidenceOmitted;
 use crate::session::SkipExecutorCapabilityDiscovery;
 use codex_features::Feature;
 use codex_guardian_reviewer::ReviewerPool;
@@ -215,6 +216,14 @@ impl PreparedGuardianContext {
         cancellation: CancellationToken,
     ) -> GuardianReviewSession {
         let session = Arc::clone(&thread.session);
+        // A fork or replacement can inherit an advanced transcript cursor. Carry
+        // its omission warning even if compaction removed the warning text.
+        if state.historical_evidence_omitted {
+            session
+                .services
+                .thread_extension_data
+                .insert(HistoricalEvidenceOmitted);
+        }
         let extensions = &session.services.thread_extension_data;
         // Compaction can replay encrypted history between verdicts on this reviewer.
         if let Some((_, declaration)) = &context.encrypted_namespace {
@@ -387,6 +396,14 @@ impl ReviewerRequest for PreparedReview {
         }
         result.analytics.verdict_validated_at = has_assessment.then(std::time::Instant::now);
         if let Some((items, history_version, mut state)) = checkpoint {
+            // Capture this bounded warning with the same committed history and
+            // cursor. Reading thread attachments does not yield after validation.
+            state.historical_evidence_omitted |= session
+                .session
+                .services
+                .thread_extension_data
+                .get::<HistoricalEvidenceOmitted>()
+                .is_some();
             state.commit_snapshot(
                 items,
                 history_version,

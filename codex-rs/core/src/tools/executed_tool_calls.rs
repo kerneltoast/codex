@@ -75,6 +75,16 @@ pub(crate) struct ExecutedToolCalls {
     pending_direct_calls: Arc<AtomicUsize>,
 }
 
+/// Wrapper outputs selected for one review, independent of later inventory pruning
+pub(crate) struct SelectedExecOutputs(HashSet<(std::mem::Discriminant<ResponseItem>, String)>);
+
+impl SelectedExecOutputs {
+    pub(crate) fn matches(&self, output: &ResponseItem) -> bool {
+        matches!(output, ResponseItem::CustomToolCallOutput { call_id, .. }
+            if self.0.contains(&(std::mem::discriminant(output), call_id.clone())))
+    }
+}
+
 /// Private bytes belong to one regular task. History keeps only the host-issued IDs.
 pub(crate) struct ResultBodyTurn {
     turn_id: String,
@@ -290,6 +300,16 @@ struct RetainedToolCalls {
 }
 
 impl RetainedToolCalls {
+    fn matches_exec_output(&self, id: &str, nested_tool_names: &[String]) -> bool {
+        self.complete
+            && self.cell_id.as_deref() == Some(id)
+            && self.calls.iter().any(|call| {
+                nested_tool_names.contains(&call.name)
+                    || nested_tool_names
+                        .contains(&codex_code_mode::normalize_code_mode_identifier(&call.name))
+            })
+    }
+
     fn invalidate_output(&mut self, turn: &Weak<ResultBodyTurn>) {
         if self.output_item_id.take().is_some() {
             for call in &mut self.calls {
@@ -560,6 +580,7 @@ impl ExecutedToolCalls {
             .filter(|capture| call.permits_result_body(capture.auth_mode))?
             .start_capture(nested_call_id)
     }
+
     /// Consult the inventory attached to this exact exec output during actor sampling.
     /// Pending cells can still produce other outputs and have no per-output inventory yet.
     pub(crate) fn exec_output_matches(
@@ -578,16 +599,22 @@ impl ExecutedToolCalls {
                     .retained_calls
                     .get(&(std::mem::discriminant(output), call_id.clone()))
             })
-            .is_some_and(|record| {
-                record.complete
-                    && record.cell_id.as_deref() == Some(call_id.as_str())
-                    && record.calls.iter().any(|call| {
-                        nested_tool_names.contains(&call.name)
-                            || nested_tool_names.contains(
-                                &codex_code_mode::normalize_code_mode_identifier(&call.name),
-                            )
-                    })
-            })
+            .is_some_and(|record| record.matches_exec_output(call_id, nested_tool_names))
+    }
+
+    /// Capture only IDs with a complete inventory on the originating wrapper
+    pub(crate) fn selected_exec_outputs(
+        &self,
+        nested_tool_names: &[String],
+    ) -> SelectedExecOutputs {
+        let state = self.lock_state();
+        let selected = state
+            .iter()
+            .flat_map(|state| &state.retained_calls)
+            .filter(|((_, id), record)| record.matches_exec_output(id, nested_tool_names))
+            .map(|(key, _)| key.clone())
+            .collect();
+        SelectedExecOutputs(selected)
     }
 
     fn lock_state(&self) -> MutexGuard<'_, Option<ExecutedToolCallRecorderState>> {

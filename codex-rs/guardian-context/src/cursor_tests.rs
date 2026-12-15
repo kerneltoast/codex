@@ -14,6 +14,7 @@ fn delta_cursor_tracks_collected_entries_across_sliding_window_retention() {
             content: crate::TranscriptContent::Text(text.to_owned()),
             original_bytes: text.len(),
             retained_source: None,
+            diagnostic_origin: None,
         })
         .collect::<Vec<_>>();
     let mut profile = ContextProfile::asynchronous();

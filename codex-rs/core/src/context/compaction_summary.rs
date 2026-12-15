@@ -1,6 +1,7 @@
 use super::ContextualUserFragment;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ContentItemKind;
+use codex_protocol::models::ResponseItem;
 use codex_protocol::models::input_text;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -10,6 +11,32 @@ pub(crate) struct CompactionSummary {
 
 impl CompactionSummary {
     pub(crate) const KIND: &str = codex_context_fragments::COMPACTION_SUMMARY_KIND;
+
+    pub(crate) fn is_item(item: &ResponseItem) -> bool {
+        let ResponseItem::Message {
+            role,
+            content,
+            internal_chat_message_metadata_passthrough: metadata,
+            ..
+        } = item
+        else {
+            return false;
+        };
+        if let Some(kinds) = metadata
+            .as_ref()
+            .and_then(|metadata| metadata.content_item_kinds.as_deref())
+        {
+            match kinds {
+                [kind] if kind.0 == Self::KIND => return true,
+                [] => {}
+                [kind] if matches!(kind.0.as_str(), "" | "unknown") => {}
+                _ => return false,
+            }
+        }
+        // Only unclassified older checkpoints need text-based recognition
+        role == "user"
+            && matches!(content.as_slice(), [ContentItem::InputText { text }] if crate::compact::is_summary_message(text))
+    }
 
     pub(crate) fn new(summary: impl Into<String>) -> Self {
         Self {

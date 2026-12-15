@@ -503,14 +503,10 @@ impl ThreadHistoryBuilder {
     }
 
     fn handle_response_item(&mut self, item: &codex_protocol::models::ResponseItem) {
-        let codex_protocol::models::ResponseItem::Message {
-            role, content, id, ..
-        } = item
-        else {
+        let codex_protocol::models::ResponseItem::Message { content, id, .. } = item else {
             return;
         };
-
-        if role != "user" {
+        if !codex_protocol::items::can_contain_hook_prompt(item) {
             return;
         }
 

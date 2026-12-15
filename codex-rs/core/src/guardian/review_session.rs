@@ -13,6 +13,7 @@ pub(crate) use setup::run_guardian_review_session;
 
 #[path = "review_session_prompt.rs"]
 mod prompt_builder;
+pub(super) use prompt_builder::PendingTranscript;
 
 #[path = "review_session_context.rs"]
 mod context_policy;
@@ -133,6 +134,16 @@ pub struct GuardianReviewSession {
     cancel_token: CancellationToken,
     reuse_key: GuardianReviewSessionReuseKey,
     state: Mutex<GuardianReviewState>,
+}
+
+pub(super) fn has_full_transcript(history: &ContextManager) -> bool {
+    history.raw_items().any(|item| {
+        matches!(item, ResponseItem::Message { role, content, .. }
+        if role == "user" && content.iter().any(|content| {
+            matches!(content, ContentItem::InputText { text }
+                if text == GUARDIAN_TRANSCRIPT_START)
+        }))
+    })
 }
 
 fn had_prior_review_context(prompt_mode: &GuardianPromptMode) -> bool {
@@ -301,7 +312,7 @@ pub(super) fn review_turn(
 
 async fn run_review_on_session(
     review_session: &GuardianReviewSession,
-    params: &GuardianReviewSessionParams,
+    params: &Arc<GuardianReviewSessionParams>,
     guardian_session_kind: GuardianReviewSessionKind,
     deadline: ReviewDeadline,
 ) -> ReviewSessionResult {
@@ -460,13 +471,7 @@ async fn run_review_on_session(
 
     let reviewer_history = review_session.session.clone_history().await;
     let reviewer_history_version = reviewer_history.history_version();
-    let reviewer_has_full_transcript = reviewer_history.raw_items().any(|item| {
-        matches!(item, ResponseItem::Message { role, content, .. }
-        if role == "user" && content.iter().any(|content| {
-            matches!(content, ContentItem::InputText { text }
-                if text == GUARDIAN_TRANSCRIPT_START)
-        }))
-    });
+    let reviewer_has_full_transcript = has_full_transcript(&reviewer_history);
     let (prompt_mode, last_admitted_node_repl_response_sequence, previous_transcript_source) = {
         let mut state = review_session.state.lock().await;
         state.pending_node_repl_evidence_admission = None;
@@ -547,9 +552,16 @@ async fn run_review_on_session(
             };
             analytics_result.had_prior_review_context =
                 Some(had_prior_review_context(&prompt_mode));
+            let sources = super::prompt::ReviewPromptSources::capture(
+                &params.parent_session,
+                Some(&params.parent_context),
+                params.spawn_config.guardian_sync_elastic_budget.as_ref(),
+            )
+            .await?;
             let prompt_items = prompt_builder::build_guardian_prompt_items(
                 params,
-                review_session,
+                &sources,
+                &review_session.session,
                 &model_info,
                 &reviewer_history,
                 history,
@@ -572,7 +584,14 @@ async fn run_review_on_session(
                 }
                 Err(error) => return Err(error.into()),
             };
-            Ok::<_, anyhow::Error>((prompt_items, items, transcript_source))
+            let replay = (had_prior_review_context(&prompt_mode) && !loaded_parent_checkpoint)
+                .then(|| PendingTranscript {
+                    params: Arc::downgrade(params),
+                    sources,
+                    history_version: reviewer_history_version,
+                    rebuilt_at: Default::default(),
+                });
+            Ok::<_, anyhow::Error>((prompt_items, items, transcript_source, replay))
         }),
     )
     .await;
@@ -589,7 +608,7 @@ async fn run_review_on_session(
             };
         }
     };
-    let (prompt_items, items, transcript_source) = match prompt_items {
+    let (prompt_items, items, transcript_source, replay) = match prompt_items {
         Ok(prompt_items) => prompt_items,
         Err(err) => {
             return ReviewSessionResult {
@@ -599,6 +618,7 @@ async fn run_review_on_session(
             };
         }
     };
+    let rebuilt_at = replay.as_ref().map(|replay| Arc::clone(&replay.rebuilt_at));
     let transcript_cursor = prompt_items.transcript_cursor;
     let node_repl_evidence_admission = (prompt_items.node_repl_evidence_sequence
         > last_admitted_node_repl_response_sequence)
@@ -620,6 +640,7 @@ async fn run_review_on_session(
                 evidence: PendingReviewContext {
                     context: prompt_items.context,
                     optional: Default::default(),
+                    replay,
                     elastic: params.spawn_config.guardian_sync_elastic_budget.clone(),
                 },
                 node_repl_evidence_sequence: node_repl_evidence_admission,
@@ -659,7 +680,13 @@ async fn run_review_on_session(
             // in sync without counting the failure as a completed review.
             state.conversation.admit_transcript(transcript_cursor);
         }
-        state.transcript_history_version = reviewer_history_version;
+        state.transcript_history_version =
+            if let Some(version) = rebuilt_at.as_ref().and_then(|version| version.get()) {
+                analytics_result.had_prior_review_context = Some(false);
+                *version
+            } else {
+                reviewer_history_version
+            };
         state.transcript_source = Some(transcript_source);
     }
     ReviewSessionResult {

@@ -19,6 +19,7 @@ mod usage;
 mod user_authorization;
 
 use crate::context::BaseInstructionsFragment;
+use crate::context::CompactionSummary;
 use crate::context::ContextualUserFragment;
 use crate::context::ModelSwitchInstructions;
 use crate::context::is_guardian_context_message;
@@ -30,7 +31,6 @@ use crate::context_manager::normalize;
 use crate::context_manager::replace_unresolvable_media_files;
 use crate::event_mapping::contextual_dev_fragments;
 use crate::event_mapping::is_contextual_user_message_content;
-use crate::event_mapping::parse_turn_item;
 use crate::guardian::GUARDIAN_MAX_ROOT_MESSAGE_TOKENS;
 use crate::guardian::guardian_truncate_text;
 use crate::session::FileAudioDurations;
@@ -56,7 +56,6 @@ use codex_history::RetainedContextEvent;
 use codex_history::RetainedInputSource;
 use codex_prompts::render_model_instructions;
 use codex_protocol::DEFAULT_FUNCTION_NAMESPACE;
-use codex_protocol::items::TurnItem;
 use codex_protocol::models::AgentMessageInputContent;
 use codex_protocol::models::AudioReference;
 use codex_protocol::models::BaseInstructions;
@@ -272,15 +271,23 @@ impl ConversationHistorySnapshot for SharedConversationHistory {
                     history
                         .reviewable_items()
                         .filter(|item| self.allows_additional_context(item))
-                        .map(|item| (&item.item, None, item.metadata.as_ref())),
+                        .map(|item| {
+                            (
+                                &item.item,
+                                item.metadata
+                                    .as_ref()
+                                    .and_then(|metadata| metadata.retained_source.as_ref()),
+                                item.metadata.as_ref(),
+                            )
+                        }),
                 );
             }
             return Box::new(
-                self.items_with_sources()
+                self.items_with_sources(/*include_summary*/ false)
                     .map(|(item, _, metadata)| (item, None, metadata)),
             );
         }
-        Box::new(self.items_with_sources())
+        Box::new(self.items_with_sources(/*include_summary*/ false))
     }
 
     fn review_history_version(&self) -> u64 {
@@ -291,6 +298,12 @@ impl ConversationHistorySnapshot for SharedConversationHistory {
                 .map_or(self.history_version, TranscriptHistory::generation);
         }
         self.history_version
+    }
+
+    fn review_history_retention(&self) -> Option<codex_history::GuardianHistoryRetention> {
+        self.review_history
+            .as_ref()
+            .map(TranscriptHistory::retention)
     }
 
     fn history_version(&self) -> u64 {
@@ -389,14 +402,17 @@ impl ConversationHistorySnapshot for SharedConversationHistory {
     }
 
     fn items(&self) -> Box<dyn Iterator<Item = &ResponseItem> + Send + '_> {
-        Box::new(self.items_with_sources().map(|(item, _, _)| item))
+        Box::new(
+            self.items_with_sources(/*include_summary*/ true)
+                .map(|(item, _, _)| item),
+        )
     }
 
     fn items_with_metadata(
         &self,
     ) -> Box<dyn Iterator<Item = (&ResponseItem, Option<&CodexHarnessMetadata>)> + Send + '_> {
         Box::new(
-            self.items_with_sources()
+            self.items_with_sources(/*include_summary*/ true)
                 .map(|(item, _, metadata)| (item, metadata)),
         )
     }
@@ -411,11 +427,26 @@ impl SharedConversationHistory {
                 .is_some_and(|metadata| metadata.additional_context_tool_output)
     }
 
-    fn items_with_sources(&self) -> impl Iterator<Item = SectionHistoryItem<'_>> + Send + '_ {
+    fn items_with_sources(
+        &self,
+        include_summary: bool,
+    ) -> impl Iterator<Item = SectionHistoryItem<'_>> + Send + '_ {
         self.items
             .iter()
             .filter(|envelope| self.allows_additional_context(envelope))
-            .filter(|envelope| !is_guardian_context_message(&envelope.item))
+            .filter(move |envelope| {
+                // The installed summary is part of the model window, not the
+                // original evidence used to review an action.
+                if envelope.item.is_user_message()
+                    && envelope
+                        .metadata
+                        .as_ref()
+                        .is_some_and(|m| m.compaction_output)
+                {
+                    return include_summary && CompactionSummary::is_item(&envelope.item);
+                }
+                !is_guardian_context_message(&envelope.item)
+            })
             .filter(|envelope| !codex_guardian_context::is_inherited_manual_approval(envelope))
             .map(|envelope| {
                 (
@@ -645,23 +676,24 @@ impl ContextManager {
         // bounded root excerpts before discarding the legacy source transcript.
         let items = &self.items;
         let retains_original_messages = self.retained_context.retains_original_user_messages();
-        Arc::make_mut(&mut self.retained_context).recover_user_message_excerpts(|id| {
-            // Prefer the backup over a compacted copy that retains the original ID.
-            let original = checkpoint
-                .into_iter()
-                .flat_map(|checkpoint| checkpoint.0.iter().map(|entry| &entry.item))
-                .chain(items.iter().map(|envelope| &envelope.item))
-                .find(|item| item.id().is_some_and(|item_id| item_id.as_str() == id));
-            let Some(TurnItem::UserMessage(original)) = original.and_then(parse_turn_item) else {
-                return None;
-            };
-            let text = original.message();
-            Some(if retains_original_messages {
-                text
-            } else {
-                guardian_truncate_text(&text, GUARDIAN_MAX_ROOT_MESSAGE_TOKENS).0
-            })
-        });
+        Arc::make_mut(&mut self.retained_context).recover_user_message_excerpts_by_source(
+            |message, order, revision| {
+                let text = Self::guardian_user_excerpt(
+                    message,
+                    order,
+                    revision,
+                    checkpoint.into_iter().flat_map(|history| history.0.iter()),
+                    items,
+                )?;
+                Ok(text.map(|text| {
+                    if retains_original_messages {
+                        text
+                    } else {
+                        guardian_truncate_text(&text, GUARDIAN_MAX_ROOT_MESSAGE_TOKENS).0
+                    }
+                }))
+            },
+        );
         let retain_legacy_authorization = self.retain_inherited_user_messages
             && self.retained_context.has_missing_user_messages()
             && (checkpoint.is_some()
@@ -682,7 +714,12 @@ impl ContextManager {
             .saturating_add(1);
         let mut history = TranscriptHistory::new(generation, self.review_budgeting);
         if let Some(checkpoint) = checkpoint {
-            history.reset(checkpoint.0.iter());
+            history.reset(
+                checkpoint
+                    .0
+                    .iter()
+                    .filter(|entry| !is_guardian_context_message(&entry.item)),
+            );
         } else {
             // Old checkpoints may predate independent capture. Start with the surviving
             // raw window; retained instructions/answers still report their own omissions.
@@ -939,11 +976,6 @@ impl ContextManager {
                 .unwrap_or_else(|| with_serialization_allowance(policy));
             truncate_function_output_payload(output, policy, estimate_tool_audio_tokens);
         }
-        if let Some(review_history) = &mut self.review_history
-            && !is_guardian_context_message(item)
-        {
-            review_history.record(&processed);
-        }
         if let Some(metadata) = metadata
             && Arc::make_mut(&mut self.retained_context).record_sender_user_messages(metadata)
         {
@@ -956,6 +988,25 @@ impl ContextManager {
         );
         if let Some(source) = &source {
             processed.metadata.get_or_insert_default().retained_source = Some(source.clone());
+        }
+        if let Some(review_history) = &mut self.review_history
+            && !is_guardian_context_message(item)
+        {
+            // Capture the source minted for this original. Replayed items retain their
+            // persisted revision, which replay_annotated_item also restores in retained facts.
+            if let Some(recorded_source) =
+                metadata.and_then(|metadata| metadata.retained_source.as_ref())
+                && source.as_ref().is_some_and(|source| {
+                    source.id == recorded_source.id && source.complete == recorded_source.complete
+                })
+            {
+                let mut original = processed.clone();
+                original.metadata.get_or_insert_default().retained_source =
+                    Some(recorded_source.clone());
+                review_history.record(&original);
+            } else {
+                review_history.record(&processed);
+            }
         }
         if is_model_generated_item(&processed.item) {
             self.last_model_output_item_count = Some(self.items.len() + 1);
@@ -1538,7 +1589,9 @@ impl ContextManager {
                     cut_idx -= 1;
                 }
                 ResponseItem::Message { role, content, .. }
-                    if role == "user" && is_contextual_user_message_content(content) =>
+                    if role == "user"
+                        && !is_instruction_turn_boundary(previous)
+                        && is_contextual_user_message_content(content) =>
                 {
                     cut_idx -= 1;
                 }
@@ -1891,22 +1944,55 @@ pub(crate) fn is_user_turn_boundary(item: &ResponseItem) -> bool {
         return false;
     };
 
-    (role == "user"
-        && !is_contextual_user_message_content(content)
-        // Local compaction persists its synthetic summary as a user-role message.
-        // It must not consume a rollback turn or become the transcript boundary.
-        && !content.iter().any(|part| matches!(part,
-            ContentItem::InputText { text } if crate::compact::is_summary_message(text))))
+    crate::event_mapping::user_message_parts(item).is_some()
         || (role == "assistant" && is_inter_agent_instruction_content(content))
 }
 
 /// Session-end realtime input is saved context, not an instruction that started or steered a turn.
 pub(crate) fn is_instruction_turn_boundary(envelope: &ResponseItemEnvelope) -> bool {
-    !envelope
-        .metadata
-        .as_ref()
-        .is_some_and(|metadata| metadata.realtime_session_end_input)
-        && is_user_turn_boundary(&envelope.item)
+    let Some(meta) = envelope.metadata.as_ref() else {
+        return is_user_turn_boundary(&envelope.item);
+    };
+    if meta.realtime_session_end_input || meta.compaction_output {
+        return false;
+    }
+    let item = &envelope.item;
+    if is_user_turn_boundary(item) {
+        return true;
+    }
+    if !item.is_user_message() {
+        return false;
+    }
+    if meta.accepted_user_media {
+        return true;
+    }
+    // Older writers retained a failed image as an incomplete user record. Keep
+    // its rollback position, not the diagnostic text.
+    let ResponseItem::Message {
+        internal_chat_message_metadata_passthrough: Some(annotations),
+        ..
+    } = item
+    else {
+        return false;
+    };
+    meta.retained_source.as_ref().is_some_and(|source| {
+        !source.complete
+            && source.id.role == codex_history::RetainedSourceRole::User
+            && !source.id.message_id.is_empty()
+            && item
+                .id()
+                .is_some_and(|id| id.as_str() == source.id.message_id)
+            && item.turn_id() == Some(source.id.turn_id.as_str())
+            && crate::context::attachment_feedback(item)
+            && annotations
+                .content_item_kinds
+                .as_ref()
+                .is_some_and(|kinds| {
+                    kinds.iter().all(|kind| {
+                        kind.as_str() == crate::image_preparation::ImagePreparationError::KIND
+                    })
+                })
+    })
 }
 
 fn is_inter_agent_instruction_content(content: &[ContentItem]) -> bool {

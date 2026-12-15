@@ -215,6 +215,7 @@ async fn test_review_session() -> (
                 fresh_parent_checkpoint: false,
                 transcript_history_version: 0,
                 transcript_source: None,
+                historical_evidence_omitted: false,
                 last_admitted_node_repl_response_sequence: 0,
                 pending_node_repl_evidence_admission: None,
             }),
@@ -755,7 +756,7 @@ async fn run_review_on_reused_session_waits_for_submitted_turn() {
     let review = tokio::spawn(async move {
         run_review_on_session(
             &review_session,
-            &params,
+            &Arc::new(params),
             GuardianReviewSessionKind::TrunkReused,
             codex_guardian_reviewer::ReviewDeadline::At(
                 tokio::time::Instant::now() + Duration::from_secs(1),
@@ -1252,7 +1253,7 @@ async fn compaction_and_review_submissions_share_execution_observer() {
     let review = tokio::spawn(async move {
         run_review_on_session(
             &review_session,
-            &params,
+            &Arc::new(params),
             GuardianReviewSessionKind::TrunkReused,
             codex_guardian_reviewer::ReviewDeadline::At(
                 tokio::time::Instant::now() + Duration::from_secs(30),

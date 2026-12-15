@@ -52,6 +52,7 @@ pub fn set_pending_guardian_review(
         .insert(crate::guardian::PendingReviewContext {
             context,
             optional,
+            replay: None,
             elastic: None,
         });
 }

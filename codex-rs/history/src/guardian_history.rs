@@ -20,6 +20,23 @@ pub struct GuardianRetainedOmissions {
     pub assistant_context: bool,
 }
 
+/// Content-free accounting for the bounded original transcript currently held by the host.
+/// Omission counters cover this capture only; old checkpoints do not prove earlier coverage.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct GuardianHistoryRetention {
+    pub user_messages: usize,
+    pub user_bytes: usize,
+    pub other_items: usize,
+    pub other_bytes: usize,
+    pub user_messages_evicted: u64,
+    pub other_items_evicted: u64,
+    pub oversized_user_messages: u64,
+    pub oversized_other_items: u64,
+    pub user_messages_reduced_to_text: u64,
+    pub prior_coverage_unknown: bool,
+    pub bytes_limit_per_kind: usize,
+}
+
 /// Original review evidence, separate from the compacted model conversation.
 /// Hosts enforce transcript retention limits both when saving and restoring it.
 #[derive(Clone, PartialEq)]

@@ -1,10 +1,8 @@
 //! Selects rollout prefixes and closes unfinished turns in forked history.
 //!
-//! In core, "user turns" are detected by scanning `ResponseItem::Message` items and
-//! interpreting them via `event_mapping::parse_turn_item(...)`.
+//! Forks and rollback use the same ordinary user message boundaries.
 
 use crate::context_manager::is_instruction_turn_boundary;
-use crate::event_mapping;
 use crate::tasks::InterruptedTurnHistoryMarker;
 use crate::tasks::interrupted_turn_history_marker;
 use codex_app_server_protocol::ThreadHistoryBuilder;
@@ -14,7 +12,7 @@ use codex_history::InitialHistory;
 use codex_history::RolloutItem;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
-use codex_protocol::items::TurnItem;
+#[cfg(test)]
 use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::TurnAbortReason;
@@ -39,8 +37,8 @@ fn rollout_item_is_user_turn_boundary(item: &RolloutItem) -> bool {
 
 /// Return the indices of user message boundaries in a rollout.
 ///
-/// A user message boundary is a `RolloutItem::ResponseItem(ResponseItem::Message { .. })`
-/// whose parsed turn item is `TurnItem::UserMessage`.
+/// Use the same boundary as rollback. An attachment that failed preparation
+/// still counts as user input, unlike a host notice.
 ///
 /// Rollouts can contain `ThreadRolledBack` markers. Those markers indicate that the
 /// last N user turns were removed from the effective thread history; we apply them here so
@@ -50,15 +48,7 @@ fn user_message_positions_in_rollout(items: &[RolloutItem]) -> Vec<usize> {
     for (idx, item) in items.iter().enumerate() {
         match item {
             RolloutItem::ResponseItem(item)
-                if !item
-                    .metadata
-                    .as_ref()
-                    .is_some_and(|metadata| metadata.realtime_session_end_input)
-                    && matches!(&item.item, ResponseItem::Message { .. })
-                    && matches!(
-                        event_mapping::parse_turn_item(&item.item),
-                        Some(TurnItem::UserMessage(_))
-                    ) =>
+                if item.item.is_user_message() && is_instruction_turn_boundary(item) =>
             {
                 user_positions.push(idx);
             }

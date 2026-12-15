@@ -802,7 +802,11 @@ fn build_compacted_history_with_limit(
                 metadata.file_audio_transcripts.clear();
                 metadata.inline_audio_transcripts.clear();
             }
+            let Some(parts) = crate::event_mapping::user_message_parts(message.original) else {
+                continue;
+            };
             let preserve_content = tokens <= remaining
+                && parts.clone().count() == content.len()
                 && content
                     .iter()
                     .all(|part| matches!(part, ContentItem::InputText { .. }));
@@ -824,7 +828,10 @@ fn build_compacted_history_with_limit(
                 // Select text and its annotations by the same source index.
                 // Do not clone discarded images/audio or infer their text's source.
                 let metadata = internal_chat_message_metadata_passthrough.as_ref();
-                let mut parts: Vec<_> = crate::event_mapping::user_input_parts(content)
+                let mut parts: Vec<_> = parts
+                    // Older clients attributed local file labels to the user.
+                    // Drop the labels before removing the adjacent media.
+                    .filter(|(index, _)| !crate::event_mapping::is_media_label(content, *index))
                     .filter_map(|(index, part)| {
                         let ContentItem::InputText { text } = part else {
                             return None;

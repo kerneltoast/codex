@@ -1,6 +1,7 @@
 //! Fits newly composed evidence into the remaining complete-request allowance.
 //! Required action evidence is never truncated. Optional evidence leaves first;
-//! hosts may shorten historical instructions after compaction cannot make room.
+//! hosts may shorten historical instructions after compaction cannot make room,
+//! then omit the oldest request entries if their minimum text cannot fit.
 //! Every reduction reserves an omission notice and preserves source order.
 //! JSON recovery shortens only the body; line mode shortens the whole rendered entry.
 //! Native deduplication prefers required and protected copies before optional eviction.
@@ -26,6 +27,7 @@ use crate::composition::PendingEnclosingCall;
 use crate::composition::SectionContent;
 use crate::composition::SectionDelivery;
 use crate::composition::SectionOutput;
+use crate::omission::HISTORICAL_OMISSION_NOTICE;
 use crate::truncation::truncate_content_to_fit;
 
 const MIN_HISTORICAL_TEXT_TOKENS: usize = 32;
@@ -52,6 +54,7 @@ pub struct Budgeted<T> {
     /// Host-verified question/answer records must be kept or omitted whole.
     pub(crate) verified_answer: bool,
     pub(crate) source: Option<codex_history::RetainedSource>,
+    pub(crate) diagnostic_origin: Option<crate::DiagnosticOrigin>,
     pub(crate) retention: Retention,
 }
 
@@ -62,6 +65,7 @@ impl<T> Budgeted<T> {
             protected: false,
             verified_answer: false,
             source: None,
+            diagnostic_origin: None,
             retention: Retention::Required,
         }
     }
@@ -86,6 +90,7 @@ impl<T> Budgeted<T> {
             protected: self.protected,
             verified_answer: self.verified_answer,
             source: self.source,
+            diagnostic_origin: self.diagnostic_origin,
             retention: self.retention,
         }
     }
@@ -96,6 +101,7 @@ impl<T> Budgeted<T> {
             protected: false,
             verified_answer: false,
             source: None,
+            diagnostic_origin: None,
             retention: Retention::Historical,
         }
     }
@@ -106,6 +112,7 @@ impl<T> Budgeted<T> {
             protected: false,
             verified_answer: false,
             source: None,
+            diagnostic_origin: None,
             retention: Retention::Optional(priority),
         }
     }
@@ -133,7 +140,9 @@ pub(crate) enum Retention {
 pub enum HistoryTruncation {
     /// Preserve original instructions while the host can still compact history.
     Preserve,
-    /// Shorten older historical entries only after optional evidence is exhausted.
+    /// Shorten older history after optional evidence is exhausted. If minimum text
+    /// still cannot fit, omit the oldest request entries with an explicit notice.
+    /// The newest historical entry remains, possibly shortened; source storage is unchanged.
     Allow,
 }
 
@@ -365,7 +374,7 @@ impl ComposedContext {
             self.admit_enclosing_call(remaining, /*limits*/ None);
             return Ok(self);
         }
-        let notice = SectionOutput {
+        let mut notice = SectionOutput {
             id: "budget_omission",
             delivery: SectionDelivery::user_content(vec![Budgeted::required(
                 ContentItem::InputText {
@@ -377,6 +386,7 @@ impl ComposedContext {
         let mut needed = required_tokens.saturating_sub(remaining);
         let mut candidates = Vec::new();
         let mut remaining_items = vec![0; self.sections.len()];
+        let mut required_item_counts = vec![0; self.sections.len()];
         let mut candidate_framing = vec![0; self.sections.len()];
         for (section_index, section) in self.sections.iter().enumerate() {
             if let SectionDelivery::Message(message) = &section.delivery
@@ -407,6 +417,7 @@ impl ComposedContext {
                 candidate_framing[section_index] =
                     content_framing_tokens(required_items + 1).saturating_sub(required_framing);
                 remaining_items[section_index] = content.len();
+                required_item_counts[section_index] = required_items;
             }
         }
         let mut history_truncated = false;
@@ -419,7 +430,7 @@ impl ComposedContext {
                     continue;
                 };
                 for item in content {
-                    if item.retention != Retention::Historical {
+                    if item.retention != Retention::Historical || item.protected {
                         continue;
                     }
                     let original_tokens = section_content_tokens(&item.content);
@@ -439,6 +450,7 @@ impl ComposedContext {
                     );
                     self.truncations.push(TruncationObservation {
                         source: None,
+                        diagnostic_origin: item.diagnostic_origin.clone(),
                         component: section.id,
                         original_bytes,
                         retained_bytes,
@@ -452,6 +464,46 @@ impl ComposedContext {
                 }
             }
         }
+        let mut removed = HashSet::new();
+        if history_truncation == HistoryTruncation::Allow && required_tokens > remaining {
+            // Byte-bounded original storage can contain more short instructions
+            // than their per-entry minimums can fit in a fresh review. This last
+            // recovery changes only the request, never its stored originals or
+            // delivery proof. Omission remains visible in later reviewer turns.
+            let previous_notice_tokens = section_tokens(&notice);
+            if let SectionDelivery::UserContent(items) = &mut notice.delivery {
+                items.push(Budgeted::protected(
+                    HISTORICAL_OMISSION_NOTICE.to_owned().into(),
+                ));
+            }
+            let additional_notice_tokens = section_tokens(&notice) - previous_notice_tokens;
+            required_tokens = required_tokens.saturating_add(additional_notice_tokens);
+            needed = needed.saturating_add(additional_notice_tokens);
+            for (section_index, index, content) in self.omissible_history() {
+                removed.insert((section_index, index));
+                let tokens = section_content_tokens(content);
+                let remove_item = |count: &mut usize| {
+                    let framing = content_framing_tokens(*count);
+                    *count -= 1;
+                    tokens.saturating_add(framing.saturating_sub(content_framing_tokens(*count)))
+                };
+                required_tokens = required_tokens
+                    .saturating_sub(remove_item(&mut required_item_counts[section_index]));
+                needed = needed.saturating_sub(remove_item(&mut remaining_items[section_index]));
+                if required_tokens <= remaining {
+                    break;
+                }
+            }
+            for (section_index, count) in required_item_counts.into_iter().enumerate() {
+                if matches!(
+                    self.sections[section_index].delivery,
+                    SectionDelivery::UserContent(_)
+                ) {
+                    candidate_framing[section_index] = content_framing_tokens(count + 1)
+                        .saturating_sub(content_framing_tokens(count));
+                }
+            }
+        }
         // Evidence that cannot fit beside the required content and notice must
         // leave first, without evicting useful smaller entries on its behalf.
         let optional_allowance =
@@ -460,7 +512,6 @@ impl ComposedContext {
                 .ok_or(SectionError::EvidenceLimitExceeded {
                     section: "request_budget",
                 })?;
-        let mut removed = HashSet::new();
         let mut remove = |section_index: usize, index: usize, tokens: usize| {
             if !removed.insert((section_index, index)) {
                 return 0;
@@ -505,6 +556,7 @@ impl ComposedContext {
                     .record_budget(section.id, message.retention, original_bytes);
                 self.truncations.push(TruncationObservation {
                     source: None,
+                    diagnostic_origin: message.diagnostic_origin.clone(),
                     component: section.id,
                     original_bytes,
                     retained_bytes: 0,
@@ -549,6 +601,7 @@ pub(crate) fn retain_content(
             }
             truncations.push(TruncationObservation {
                 source: None,
+                diagnostic_origin: item.diagnostic_origin.clone(),
                 component: section.id,
                 original_bytes,
                 retained_bytes: 0,

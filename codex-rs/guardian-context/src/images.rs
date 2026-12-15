@@ -69,6 +69,7 @@ impl ComposedContext {
                 let Some(prepared) = prepare(image, detail) else {
                     self.truncations.push(TruncationObservation {
                         source: None,
+                        diagnostic_origin: item.diagnostic_origin.clone(),
                         component: section.id,
                         original_bytes: item.content.evidence_bytes(),
                         retained_bytes: 0,

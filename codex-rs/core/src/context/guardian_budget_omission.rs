@@ -8,9 +8,13 @@ use codex_protocol::models::input_text;
 /// Identifies incomplete evidence without implying additional authority.
 pub struct GuardianBudgetOmission;
 
+impl GuardianBudgetOmission {
+    pub(crate) const KIND: &str = "guardian.context_omission";
+}
+
 impl ContextualUserFragment for GuardianBudgetOmission {
     fn content_kind(&self) -> ContentItemKind {
-        ContentItemKind("guardian.context_omission".to_owned())
+        ContentItemKind(Self::KIND.to_owned())
     }
 
     fn role(&self) -> &'static str {

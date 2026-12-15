@@ -66,7 +66,7 @@ use crate::context::ContextualUserFragment;
 use crate::context::HookAdditionalContext;
 use crate::environment_selection::TurnEnvironmentSnapshot;
 use crate::event_mapping::is_contextual_user_message_content;
-use crate::event_mapping::user_input_parts;
+use crate::event_mapping::user_message_parts;
 use crate::guardian::GuardianReviewContext;
 use crate::hook_environment_executor::with_environment_hooks;
 use crate::hook_environment_executor::with_tool_environment_hooks;
@@ -702,7 +702,9 @@ pub(crate) fn legacy_notify_input_messages(input: &[ResponseItem]) -> Vec<String
                 return None;
             }
             Some(
-                user_input_parts(content)
+                user_message_parts(item)?
+                    // Don't expose a previously suppressed media label
+                    .filter(|(i, _)| !crate::event_mapping::is_media_label(content, *i))
                     .filter_map(|(_, part)| match part {
                         ContentItem::InputText { text } => Some(text.as_str()),
                         ContentItem::InputImage { .. }

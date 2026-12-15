@@ -102,8 +102,16 @@ impl std::fmt::Debug for RetainedUserMessage {
     }
 }
 
+/// The surviving copies disagree about the original instruction
+#[derive(Debug)]
+pub struct ConflictingUserSource;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 struct Ordered<T> {
+    // A later checkpoint can drop one of two conflicting sources. Keep the
+    // rejection with the record so the survivor can't win by default.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    source_conflict: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     revision: Option<codex_protocol::ResponseItemId>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -295,6 +303,9 @@ fn bound_family_with_limit<T: Serialize>(
 }
 
 impl RetainedUserMessage {
+    /// Before configurable retention, a larger instruction left an empty slot
+    pub const FIXED_RECORD_BYTES: usize = MAX_RECORD_BYTES;
+
     fn bound(&mut self, max_record_bytes: usize) {
         if self.text.len() > max_record_bytes
             || serde_json::to_vec(self).map_or(true, |bytes| bytes.len() > max_record_bytes)
@@ -463,6 +474,7 @@ impl RetainedContext {
         messages.bound();
         let order = self.record_order(metadata.user_input_order);
         self.sender_deliveries.push_back(Ordered {
+            source_conflict: false,
             revision: None,
             inherited: false,
             order,
@@ -594,6 +606,13 @@ impl RetainedContext {
         if let Some(index) = self.user_messages.iter().position(|entry| {
             message.message_id.is_some() && entry.value.message_id == message.message_id
         }) {
+            // A standalone fork adopts its inherited prefix after restoring
+            // local evidence. A reused ID in the prefix can't replace a local
+            // instruction or move it into parent scope.
+            if inherited && !self.user_messages[index].inherited {
+                self.user_messages_incomplete = true;
+                return None;
+            }
             if self.user_messages[index].value == message
                 && self.user_messages[index].inherited == inherited
             {
@@ -613,6 +632,7 @@ impl RetainedContext {
             .as_ref()
             .map(|_| context_ids.next_item("retained"));
         let entry = Ordered {
+            source_conflict: false,
             revision,
             inherited,
             order,
@@ -630,18 +650,42 @@ impl RetainedContext {
         &mut self,
         mut excerpt_for_id: impl FnMut(&str) -> Option<String>,
     ) {
+        self.recover_user_message_excerpts_by_source(|message, _, _| {
+            Ok(message.message_id.as_deref().and_then(&mut excerpt_for_id))
+        });
+    }
+
+    /// An item ID alone can't distinguish reused IDs across turns, copied
+    /// parent instructions, or different revisions of the same message.
+    pub fn recover_user_message_excerpts_by_source(
+        &mut self,
+        mut excerpt: impl FnMut(
+            &RetainedUserMessage,
+            RetainedContextOrder,
+            Option<&codex_protocol::ResponseItemId>,
+        ) -> Result<Option<String>, ConflictingUserSource>,
+    ) {
         let max_record_bytes = self.user_record_bytes();
         for entry in &mut self.user_messages {
-            let message = &mut entry.value;
-            if message.text.is_empty()
-                && !message.complete
-                && let Some(text) = message.message_id.as_deref().and_then(&mut excerpt_for_id)
-            {
-                message.text = text;
-                message.bound(max_record_bytes);
+            if !entry.value.text.is_empty() || entry.value.complete || entry.source_conflict {
+                continue;
+            }
+            match excerpt(&entry.value, entry.key(), entry.revision.as_ref()) {
+                Ok(Some(text)) => {
+                    entry.value.text = text;
+                    entry.value.bound(max_record_bytes);
+                }
+                Ok(None) => {}
+                Err(ConflictingUserSource) => entry.source_conflict = true,
             }
         }
         self.bound_user_family();
+    }
+
+    pub fn has_conflicting_source(&self, message: &RetainedUserMessage) -> bool {
+        self.user_messages
+            .iter()
+            .any(|entry| entry.source_conflict && std::ptr::eq(&entry.value, message))
     }
 
     /// Same-event delivery is idempotent; changed contents replace that source's record.
@@ -681,6 +725,7 @@ impl RetainedContext {
                 }
                 let order = self.record_order(*acceptance_order);
                 self.verified_answers.push_back(Ordered {
+                    source_conflict: false,
                     revision: None,
                     inherited: false,
                     order,

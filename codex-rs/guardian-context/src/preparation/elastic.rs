@@ -30,7 +30,10 @@ impl ComposedContext {
     ) -> Result<PreparedElasticContext<'_>, SectionError> {
         for section in &mut self.sections {
             // Request scaffolding is not a contributed evidence section.
-            if matches!(section.id, "intro" | "budget_omission") {
+            if matches!(
+                section.id,
+                "intro" | "budget_omission" | "prior_budget_omission"
+            ) {
                 continue;
             }
             match &mut section.delivery {
@@ -72,6 +75,7 @@ impl ComposedContext {
                                 .record_item(group, original_bytes, /*retained*/ 0);
                             self.truncations.push(TruncationObservation {
                                 source: item.source.clone(),
+                                diagnostic_origin: item.diagnostic_origin.clone(),
                                 component: section.id,
                                 original_bytes,
                                 retained_bytes: 0,
@@ -97,6 +101,7 @@ impl ComposedContext {
                             .record_item(group, original_bytes, retained_bytes);
                         self.truncations.push(TruncationObservation {
                             source: item.source.clone(),
+                            diagnostic_origin: item.diagnostic_origin.clone(),
                             component: section.id,
                             original_bytes,
                             retained_bytes,

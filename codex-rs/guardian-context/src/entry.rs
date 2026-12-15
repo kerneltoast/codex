@@ -85,6 +85,9 @@ pub struct ConversationTranscriptEntry {
     pub original_bytes: usize,
     /// Original source revision and display order, established from host metadata.
     pub retained_source: Option<RetainedTranscriptSource>,
+    /// Preserved even after the recent retained family no longer contains this original.
+    /// Separate from the completeness-sensitive proof used to deduplicate instructions.
+    pub diagnostic_origin: Option<crate::DiagnosticOrigin>,
 }
 
 /// Display ordering is separate from source identity and cannot establish delivery.

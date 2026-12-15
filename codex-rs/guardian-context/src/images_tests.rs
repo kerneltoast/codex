@@ -287,6 +287,7 @@ fn fixed_screenshot_admission_accounts_for_required_and_optional_calls() {
                         content: TranscriptContent::Text(arguments.to_owned()),
                         original_bytes: arguments.len(),
                         retained_source: None,
+                        diagnostic_origin: None,
                     }],
                 },
                 ContextSection::TranscriptImages(TranscriptImages {

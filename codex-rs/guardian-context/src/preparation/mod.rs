@@ -312,6 +312,7 @@ pub(crate) fn prepare_sections(
                             original_assistant_bytes: 0,
                             kind: RetainedInstructionKind::HostNotice,
                             source: None,
+                            diagnostic_origin: None,
                         },
                     );
                 }
@@ -323,6 +324,7 @@ pub(crate) fn prepare_sections(
                             original_assistant_bytes: 0,
                             kind: RetainedInstructionKind::HostNotice,
                             source: None,
+                            diagnostic_origin: None,
                         },
                     );
                 }

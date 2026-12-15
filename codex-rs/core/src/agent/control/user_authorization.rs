@@ -17,9 +17,9 @@ use crate::codex_thread::GuardianRootSnapshot;
 use crate::compact::is_summary_message;
 use crate::context::ContextualUserFragment;
 use crate::context::UserGoalUpdate;
-use crate::context::is_contextual_user_fragment;
+use crate::context::has_attributed_user_input;
+use crate::context::is_contextual_user_text;
 use crate::context_manager::ContextManager;
-use crate::event_mapping::parse_turn_item;
 use codex_guardian_context::ContextBudgeting;
 use codex_guardian_context::PreparedRootCandidates;
 use codex_guardian_context::RootAssistantCandidate;
@@ -34,11 +34,28 @@ use codex_history::RetainedContextOrder;
 use codex_history::RetainedUserMessage;
 use codex_protocol::AgentPath;
 use codex_protocol::ThreadId;
-use codex_protocol::items::TurnItem;
-use codex_protocol::models::ContentItem;
 use codex_protocol::models::MessagePhase;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::MultiAgentVersion;
+
+fn matches_original_text(item: &ResponseItem, text: &str, complete: bool) -> bool {
+    if !has_attributed_user_input(item) {
+        return false;
+    }
+    // A fixed review can store a bounded rendering of either the
+    // newline-separated record or the undelimited display text.
+    let matches = |original: String| {
+        original == text
+            || (!complete
+                && crate::guardian::guardian_truncate_text(
+                    &original,
+                    crate::guardian::GUARDIAN_MAX_ROOT_MESSAGE_TOKENS,
+                )
+                .0 == text)
+    };
+    ContextManager::guardian_record_text(item).is_some_and(matches)
+        || ContextManager::guardian_user_text(item).is_some_and(matches)
+}
 
 impl ContextManager {
     pub(super) fn guardian_root_candidates(
@@ -73,19 +90,15 @@ impl ContextManager {
                 .annotated_items()
                 .iter()
                 .filter_map(|envelope| {
-                    let item = &envelope.item;
-                    let Some(TurnItem::UserMessage(message)) = parse_turn_item(item) else {
-                        return None;
-                    };
-                    let text = message.message();
-                    if is_summary_message(&text)
-                        || text.trim_start().starts_with("<user_action>")
-                        || is_contextual_user_fragment(&ContentItem::InputText {
-                            text: text.clone(),
-                        })
+                    if envelope
+                        .metadata
+                        .as_ref()
+                        .is_some_and(|m| m.compaction_output)
                     {
                         return None;
                     }
+                    let item = &envelope.item;
+                    let text = Self::guardian_user_text(item)?;
                     let order = envelope
                         .metadata
                         .as_ref()
@@ -109,41 +122,67 @@ impl ContextManager {
             .ordered_entries()
             .filter_map(|(order, entry)| match entry {
                 RetainedContextEntry::UserMessage(message) => {
+                    let source = std::cell::LazyCell::new(|| retained_context.source(entry));
                     let text = if message.text.is_empty() && !message.complete {
-                        // Older records may omit a large instruction. Recover that exact
-                        // source while it remains available in the parent context.
-                        let original = message.message_id.as_deref().and_then(|id| {
-                            root_history
-                                .raw_items()
-                                .chain(root_history.guardian_history_items().into_iter().flatten())
-                                .find(|item| {
-                                    item.id().is_some_and(|item_id| item_id.as_str() == id)
-                                })
-                        });
-                        let Some(TurnItem::UserMessage(original)) =
-                            original.and_then(parse_turn_item)
-                        else {
+                        if retained_context.has_conflicting_source(message) {
+                            missing_root_instructions = true;
+                            return None;
+                        }
+                        // A Fixed view can omit an Elastic record even when the
+                        // original no longer needs a backup.
+                        let original = source
+                            .as_ref()
+                            .and_then(|source| {
+                                root_history.retained_context().user_text_at(order, source)
+                            })
+                            .map(str::to_owned)
+                            .or_else(|| {
+                                Self::guardian_user_excerpt(
+                                    message,
+                                    order,
+                                    source.as_ref().map(|s| &s.revision),
+                                    root_history.guardian_backup(),
+                                    root_history.annotated_items(),
+                                )
+                                .ok()
+                                .flatten()
+                            });
+                        let Some(text) = original else {
                             missing_root_instructions = true;
                             return None;
                         };
-                        Cow::Owned(original.message())
+                        Cow::Owned(text)
                     } else {
                         Cow::Borrowed(message.text.as_str())
                     };
                     let is_goal_update = UserGoalUpdate::matches_text(&text);
-                    // A retained placeholder cannot recover an omitted goal restriction.
                     missing_root_instructions |= is_goal_update && !message.complete;
-                    if is_contextual_user_fragment(&ContentItem::InputText {
-                        text: text.to_string(),
-                    }) && !is_goal_update
+
+                    // A retained copy doesn't carry its original annotations.
+                    // Don't promote a harness fragment based on a reused ID.
+                    if !is_goal_update
+                        && (is_contextual_user_text(&text)
+                            || !message.complete && is_summary_message(&text))
+                        && !root_history
+                            .annotated_items()
+                            .iter()
+                            .chain(root_history.guardian_backup())
+                            .any(|entry| {
+                                Self::guardian_source_matches(
+                                    entry,
+                                    message,
+                                    order,
+                                    source.as_ref().map(|s| &s.revision),
+                                ) && matches_original_text(&entry.item, &text, message.complete)
+                            })
                     {
+                        missing_root_instructions = true;
                         return None;
                     }
-                    (!is_summary_message(&text) && !text.trim_start().starts_with("<user_action>"))
-                        .then(|| RootMessageCandidate {
-                            order: Some(order),
-                            message: GuardianRootMessage::User(text.to_string()),
-                        })
+                    Some(RootMessageCandidate {
+                        order: Some(order),
+                        message: GuardianRootMessage::User(text.into_owned()),
+                    })
                 }
                 RetainedContextEntry::VerifiedAnswer(answer) => Some(RootMessageCandidate {
                     order: Some(order),

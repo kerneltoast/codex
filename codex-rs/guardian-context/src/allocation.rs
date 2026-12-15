@@ -593,6 +593,7 @@ fn retain_selected(context: &mut ComposedContext, selected: &HashSet<(usize, usi
                 );
                 context.truncations.push(TruncationObservation {
                     source: None,
+                    diagnostic_origin: None,
                     component: section.id,
                     original_bytes,
                     retained_bytes,
@@ -610,6 +611,7 @@ fn retain_selected(context: &mut ComposedContext, selected: &HashSet<(usize, usi
                     .record_budget(section.id, message.retention, original_bytes);
                 context.truncations.push(TruncationObservation {
                     source: message.source.clone(),
+                    diagnostic_origin: message.diagnostic_origin.clone(),
                     component: section.id,
                     original_bytes,
                     retained_bytes: 0,

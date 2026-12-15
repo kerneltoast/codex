@@ -991,6 +991,7 @@ fn collect_guardian_transcript_entries_skips_contextual_user_messages() {
             content: codex_guardian_context::TranscriptContent::Text("hello".to_string()),
             original_bytes: "hello".len(),
             retained_source: None,
+            diagnostic_origin: None,
         }
     );
 }

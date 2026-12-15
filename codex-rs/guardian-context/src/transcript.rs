@@ -204,6 +204,19 @@ fn collect_transcript_for_review(
                 internal_chat_message_metadata_passthrough,
                 ..
             } => {
+                // Joining all the text would attribute attachment errors and
+                // local file labels to the author of the caption. Legacy
+                // messages and single-source goal updates don't necessarily
+                // have any positively attributed user parts.
+                let user_parts = internal_chat_message_metadata_passthrough
+                    .as_ref()
+                    .and_then(|meta| meta.content_item_metadata.as_deref())
+                    .filter(|parts| {
+                        role == "user"
+                            && parts
+                                .iter()
+                                .any(|part| part.provenance == ContentItemProvenance::User)
+                    });
                 let text = content
                     .iter()
                     .enumerate()
@@ -211,6 +224,12 @@ fn collect_transcript_for_review(
                         ContentItem::InputText { text } | ContentItem::OutputText { text, .. }
                             if !text.is_empty() =>
                         {
+                            if user_parts.is_some_and(|parts| {
+                                parts.len() != content.len()
+                                    || parts[index].provenance != ContentItemProvenance::User
+                            }) {
+                                return None;
+                            }
                             // Check each approval part before joining developer text.
                             if role == "developer" {
                                 let metadata =
@@ -281,6 +300,11 @@ fn collect_transcript_for_review(
                         content: TranscriptContent::NativeMessage(Box::new(item.clone())),
                         original_bytes: bytes,
                         retained_source: None,
+                        diagnostic_origin: crate::DiagnosticOrigin::from_item(
+                            item,
+                            source,
+                            "assistant",
+                        ),
                     });
                     continue;
                 }
@@ -352,6 +376,11 @@ fn collect_transcript_for_review(
                         content: TranscriptContent::NativeMessage(Box::new(item.clone())),
                         original_bytes: crate::budget::ByteCount::item(item),
                         retained_source: None,
+                        diagnostic_origin: crate::DiagnosticOrigin::from_item(
+                            item,
+                            source,
+                            "assistant",
+                        ),
                     });
                     continue;
                 }
@@ -490,6 +519,11 @@ fn collect_transcript_for_review(
             == codex_history::UserInputOrigin::Heartbeat;
         let heartbeat = codex_history::Heartbeat::from_message(item).map(Into::into);
         entries.push(ConversationTranscriptEntry {
+            diagnostic_origin: crate::DiagnosticOrigin::from_item(
+                item,
+                source,
+                kind.diagnostic_author(),
+            ),
             retained_source: retained_context.and_then(|context| {
                 let source = source.filter(|source| {
                     source.complete

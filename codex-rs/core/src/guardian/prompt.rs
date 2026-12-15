@@ -127,8 +127,79 @@ pub(super) fn planned_action(
     Ok(action)
 }
 
+/// Mutable parent sources that must not advance while the reviewer compacts
+pub(super) struct ReviewPromptSources {
+    config: std::sync::Arc<crate::config::Config>,
+    thread_id: codex_protocol::ThreadId,
+    root: Option<codex_guardian_context::RootConversationInput>,
+    repl: Option<codex_guardian_reviewer::NodeReplReviewEvidenceSnapshot>,
+    pub(super) selected_exec: Option<crate::tools::SelectedExecOutputs>,
+}
+
+impl ReviewPromptSources {
+    pub(super) async fn capture(
+        session: &Session,
+        context: Option<&GuardianReviewContext>,
+        budget: Option<&codex_guardian_context::ElasticBudgetConfig>,
+    ) -> anyhow::Result<Self> {
+        let config = session.get_config().await;
+        let root = session
+            .guardian_root_snapshot()
+            .await?
+            .and_then(|snapshot| snapshot.request_candidates);
+        let repl = if context.is_some_and(|context| {
+            node_repl_review_evidence_mode(context.turn()) != NodeReplReviewEvidenceMode::Disabled
+        }) {
+            session
+                .services
+                .thread_extension_data
+                .get::<NodeReplReviewEvidence>()
+                .and_then(|evidence| evidence.snapshot_since(0))
+        } else {
+            None
+        };
+        let selected_exec = budget
+            .map(codex_guardian_context::ElasticBudgetConfig::selected_exec_tools)
+            .filter(|names| !names.is_empty())
+            .map(|names| {
+                session
+                    .services
+                    .executed_tool_calls
+                    .selected_exec_outputs(names)
+            });
+        Ok(Self {
+            selected_exec,
+            config,
+            thread_id: session.thread_id,
+            root,
+            repl,
+        })
+    }
+}
+
+#[cfg(test)]
 pub(super) async fn collect_guardian_prompt_items_with_parent_turn(
     session: &Session,
+    transcript_history: GuardianTranscriptHistory<'_>,
+    parent_context: Option<&GuardianReviewContext>,
+    reasons: ApprovalRequestReasons,
+    request: GuardianApprovalRequest,
+    is_selected_exec_output: Option<&SelectedExecOutputPredicate<'_>>,
+    reviewed_node_repl_evidence_sequence: u64,
+) -> anyhow::Result<CollectedGuardianPrompt> {
+    collect_prompt(
+        &ReviewPromptSources::capture(session, parent_context, /*budget*/ None).await?,
+        transcript_history,
+        parent_context,
+        reasons,
+        request,
+        is_selected_exec_output,
+        reviewed_node_repl_evidence_sequence,
+    )
+}
+
+pub(super) fn collect_prompt(
+    sources: &ReviewPromptSources,
     transcript_history: GuardianTranscriptHistory<'_>,
     parent_context: Option<&GuardianReviewContext>,
     reasons: ApprovalRequestReasons,
@@ -150,12 +221,8 @@ pub(super) async fn collect_guardian_prompt_items_with_parent_turn(
     } else {
         GUARDIAN_MAX_TOOL_ENTRY_TOKENS
     };
-    let config = session.get_config().await;
-    let root_authorization = session
-        .guardian_root_snapshot()
-        .await?
-        .and_then(|snapshot| snapshot.request_candidates);
-    let budget_config = parent_context.map_or(&config, |context| &context.turn().config);
+    let config = &sources.config;
+    let budget_config = parent_context.map_or(config, |context| &context.turn().config);
     let budgeting = budget_config.guardian_context_budgeting();
     let retained_context = history
         .retained_context()
@@ -171,20 +238,21 @@ pub(super) async fn collect_guardian_prompt_items_with_parent_turn(
         budget_config.guardian_sync_elastic_budget.as_ref(),
     )?;
     let permissions = super::permissions::for_request(&request, parent_context)?;
-    let node_repl_snapshot = if node_repl_transcripts_enabled {
-        session
-            .services
-            .thread_extension_data
-            .get::<NodeReplReviewEvidence>()
-            .and_then(|evidence| evidence.snapshot_since(reviewed_node_repl_evidence_sequence))
-    } else {
-        None
-    };
-    let node_repl_context = node_repl_snapshot
+    let node_repl_snapshot = sources
+        .repl
         .as_ref()
-        .map(|snapshot| snapshot.context(evidence_mode));
+        .filter(|snapshot| snapshot.sequence > reviewed_node_repl_evidence_sequence);
+    let node_repl_context = node_repl_snapshot.map(|snapshot| {
+        let mut context = snapshot.context(evidence_mode);
+        let offset = context
+            .responses
+            .partition_point(|response| response.sequence <= reviewed_node_repl_evidence_sequence);
+        context.responses = &context.responses[offset..];
+        context.omitted_responses = (snapshot.sequence - reviewed_node_repl_evidence_sequence)
+            .saturating_sub(context.responses.len() as u64);
+        context
+    });
     let node_repl_evidence_sequence = node_repl_snapshot
-        .as_ref()
         .map_or(reviewed_node_repl_evidence_sequence, |snapshot| {
             snapshot.sequence
         });
@@ -210,17 +278,18 @@ pub(super) async fn collect_guardian_prompt_items_with_parent_turn(
         .and_then(|context| context.root_evidence.as_deref())
         .map(super::recorded_tool_call::root_messages)
         .unwrap_or_default();
+    let review_history = GuardianReviewHistory {
+        history,
+        retained_context: retained_context.as_deref(),
+        use_parent_checkpoint,
+    };
     let sections = collect_guardian_context(SectionInput {
         target: profile.target,
-        history: &GuardianReviewHistory {
-            history,
-            retained_context: retained_context.as_deref(),
-            use_parent_checkpoint,
-        },
+        history: &review_history,
         transcript: &profile.transcript,
         is_selected_exec_output,
         root_conversation: &recorded_root,
-        root_conversation_candidates: root_authorization.as_ref(),
+        root_conversation_candidates: sources.root.as_ref(),
         trusted_user_answers: &trusted_user_inputs,
         planned_action: Some(&planned_action),
         permissions: permissions.as_ref(),
@@ -230,6 +299,18 @@ pub(super) async fn collect_guardian_prompt_items_with_parent_turn(
         images: None,
         node_repl: node_repl_context.as_ref(),
     })?;
+    super::diagnostics::record_selection(
+        &codex_diagnostics::harness::DiagnosticsLog::new(&config.codex_home),
+        serde_json::json!({
+            "thread_id": sources.thread_id,
+            "turn_id": parent_context.map(|context| &context.turn().sub_id),
+            "action_id": super::approval_request::guardian_request_target_item_id(&request),
+        }),
+        history,
+        &FilteredGuardianHistory(&review_history),
+        &sections,
+        use_parent_checkpoint,
+    );
     Ok(CollectedGuardianPrompt {
         sections,
         profile,
@@ -238,7 +319,7 @@ pub(super) async fn collect_guardian_prompt_items_with_parent_turn(
         } else {
             history.review_history_version()
         },
-        session_id: session.thread_id.to_string(),
+        session_id: sources.thread_id.to_string(),
         node_repl_evidence_sequence,
     })
 }
@@ -328,11 +409,9 @@ impl SectionHistory for FilteredGuardianHistory<'_> {
     }
 
     fn items_with_sources(&self) -> Box<dyn Iterator<Item = SectionHistoryItem<'_>> + Send + '_> {
-        Box::new(
-            self.0
-                .items_with_sources()
-                .filter(|(item, _, _)| !is_guardian_context_message(item)),
-        )
+        Box::new(self.0.items_with_sources().filter(|(item, _, _)| {
+            !is_guardian_context_message(item) && !crate::context::CompactionSummary::is_item(item)
+        }))
     }
 
     fn retained_context(&self) -> Option<&codex_history::RetainedContext> {

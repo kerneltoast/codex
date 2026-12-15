@@ -6,6 +6,7 @@ use codex_protocol::items::UserMessageItem;
 use codex_protocol::items::WebSearchItem;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ContentItemKind;
+use codex_protocol::models::ContentItemProvenance;
 use codex_protocol::models::MessagePhase;
 use codex_protocol::models::ReasoningItemContent;
 use codex_protocol::models::ReasoningItemReasoningSummary;
@@ -89,38 +90,84 @@ fn is_contextual_dev_fragment(content_item: &ContentItem) -> bool {
     })
 }
 
-/// User-input parts with their original indices. Media wrapper labels are not
-/// user text; retain the indices so history edits can carry the right annotations.
-pub(crate) fn user_input_parts(
-    message: &[ContentItem],
-) -> impl Iterator<Item = (usize, &ContentItem)> {
+pub(crate) fn is_media_label(message: &[ContentItem], index: usize) -> bool {
+    let ContentItem::InputText { text } = &message[index] else {
+        return false;
+    };
     message
-        .iter()
-        .enumerate()
-        .filter(|(idx, content_item)| match content_item {
-            ContentItem::InputText { text } => {
-                let opens_media = message
-                    .get(idx + 1)
-                    .is_some_and(|part| is_opening_media_label(text, part));
-                let closes_media = idx
-                    .checked_sub(1)
-                    .is_some_and(|i| is_closing_media_label(text, &message[i]));
-                !opens_media && !closes_media
-            }
-            ContentItem::InputImage { .. }
-            | ContentItem::InputAudio { .. }
-            | ContentItem::OutputText { .. } => true,
-        })
+        .get(index + 1)
+        .is_some_and(|part| is_opening_media_label(text, part))
+        || index
+            .checked_sub(1)
+            .and_then(|i| message.get(i))
+            .is_some_and(|part| is_closing_media_label(text, part))
 }
 
-fn parse_user_message(message: &[ContentItem]) -> Option<UserMessageItem> {
-    if is_contextual_user_message_content(message) {
+// The role also carries context and hook output. A known user part doesn't make
+// adjacent notices or private context user instructions. Keep the original
+// indices for callers that copy the annotations.
+pub(crate) fn user_message_parts(
+    item: &ResponseItem,
+) -> Option<impl Iterator<Item = (usize, &ContentItem)> + Clone> {
+    let ResponseItem::Message {
+        role,
+        content,
+        internal_chat_message_metadata_passthrough: metadata,
+        ..
+    } = item
+    else {
+        return None;
+    };
+    if role != "user" || crate::context::CompactionSummary::is_item(item) {
         return None;
     }
+    let kinds = metadata
+        .as_ref()
+        .and_then(|m| m.content_item_kinds.as_deref())
+        .filter(|p| !p.is_empty());
+    let sources = metadata
+        .as_ref()
+        .and_then(|m| m.content_item_metadata.as_deref())
+        .filter(|p| !p.is_empty());
+    if kinds.is_some_and(|p| p.len() != content.len())
+        || sources.is_some_and(|p| p.len() != content.len())
+    {
+        return None;
+    }
+    if crate::context::UserGoalUpdate::message_text(item).is_some() {
+        return None;
+    }
+    // A truncation notice has its own source even in a legacy message. Keep the
+    // remaining unclassified parts on the historical path.
+    let has_user = sources.is_some_and(|parts| {
+        parts
+            .iter()
+            .any(|part| part.provenance == ContentItemProvenance::User)
+    });
+    let contextual = is_contextual_user_message_content(content);
+    let parts = content.iter().enumerate().filter(move |&(i, part)| {
+        let kind = kinds.map(|kinds| &kinds[i]);
+        let user_kind = kind.is_some_and(|kind| crate::context::user_part(kind, part));
+        let unknown = kind.is_none_or(|kind| matches!(kind.as_str(), "" | "unknown"));
+        match sources.map(|sources| &sources[i].provenance) {
+            Some(ContentItemProvenance::User) => user_kind || unknown && !contextual,
+            None | Some(ContentItemProvenance::Unknown) => {
+                !has_user && (user_kind || unknown && !contextual) && !is_media_label(content, i)
+            }
+            _ => false,
+        }
+    });
+    // A client can submit an empty turn. Don't synthesize one when projecting a
+    // nonempty message leaves only host-generated parts.
+    (content.is_empty() || parts.clone().next().is_some()).then_some(parts)
+}
 
+fn parse_user_message<'a>(
+    parts: impl Iterator<Item = (usize, &'a ContentItem)>,
+) -> UserMessageItem {
     let mut content: Vec<UserInput> = Vec::new();
 
-    for (_, content_item) in user_input_parts(message) {
+    for (_, content_item) in parts {
         match content_item {
             ContentItem::InputText { text } => {
                 content.push(UserInput::Text {
@@ -146,7 +193,7 @@ fn parse_user_message(message: &[ContentItem]) -> Option<UserMessageItem> {
         }
     }
 
-    Some(UserMessageItem::new(&content))
+    UserMessageItem::new(&content)
 }
 
 fn parse_agent_message(
@@ -191,9 +238,15 @@ pub fn parse_turn_item(item: &ResponseItem) -> Option<TurnItem> {
             phase,
             ..
         } => match role.as_str() {
-            "user" => parse_visible_hook_prompt_message(id.as_deref(), content)
-                .map(TurnItem::HookPrompt)
-                .or_else(|| parse_user_message(content).map(TurnItem::UserMessage)),
+            "user" => {
+                if let Some(parts) = user_message_parts(item) {
+                    return Some(TurnItem::UserMessage(parse_user_message(parts)));
+                }
+                if !codex_protocol::items::can_contain_hook_prompt(item) {
+                    return None;
+                }
+                parse_visible_hook_prompt_message(id.as_deref(), content).map(TurnItem::HookPrompt)
+            }
             "assistant" => Some(TurnItem::AgentMessage(parse_agent_message(
                 id.as_deref(),
                 content,

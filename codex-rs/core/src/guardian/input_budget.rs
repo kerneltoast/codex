@@ -36,10 +36,10 @@ use crate::session::step_context::StepContext;
 use crate::session::turn::build_prompt;
 use crate::session::turn_context::TurnContext;
 
-#[derive(Clone)]
 pub(crate) struct PendingReviewContext {
     pub optional: OptionalReviewInputs,
     pub context: ComposedContext,
+    pub(crate) replay: Option<super::review_session::PendingTranscript>,
     pub elastic: Option<codex_guardian_context::ElasticBudgetConfig>,
 }
 
@@ -132,6 +132,16 @@ pub(crate) fn should_compact(session: &Session) -> CodexResult<bool> {
         .thread_extension_data
         .get::<CheckpointRecovery>()
     else {
+        // A rebuilt input already had its final budget pass. Do not summarize
+        // the replacement again or classify local exhaustion as a service error.
+        let store = &session.services.thread_extension_data;
+        if let Some(pending) = store.get::<PendingReviewContext>()
+            && let Some(replay) = &pending.replay
+            && replay.rebuilt_at.get().is_some()
+        {
+            store.insert(super::request_budget::ExhaustedReviewBudget::Detected);
+            return Err(CodexErr::ContextWindowExceeded);
+        }
         return Ok(true);
     };
     if recovery.fresh_parent_checkpoint {
@@ -141,6 +151,22 @@ pub(crate) fn should_compact(session: &Session) -> CodexResult<bool> {
     Err(CodexErr::InvalidRequest(
         "Guardian needs compaction; restart from the parent checkpoint".to_owned(),
     ))
+}
+
+/// Whole original messages were omitted from an accepted review. The transcript cursor
+/// can advance past them, so every later review in this reviewer must keep the warning.
+pub(super) struct HistoricalEvidenceOmitted;
+
+fn with_known_history_omission(session: &Session, mut context: ComposedContext) -> ComposedContext {
+    if session
+        .services
+        .thread_extension_data
+        .get::<HistoricalEvidenceOmitted>()
+        .is_some()
+    {
+        context.retain_original_history_omission();
+    }
+    context
 }
 
 /// Frozen originals for this review, restored only if its live history is compacted.
@@ -166,7 +192,7 @@ pub(crate) async fn check_pending(session: &Session, turn: &TurnContext) -> Code
         codex_protocol::protocol::TruncationPolicy::Bytes(base.text.len()).token_budget();
     let maximum = effective_input_token_limit(turn.model_info(), turn.config.model_context_window)
         .saturating_sub(super::request_budget::INPUT_TOKEN_MARGIN);
-    let context = pending.context.clone();
+    let context = with_known_history_omission(session, pending.context.clone());
     let history = session
         .clone_history()
         .await
@@ -214,12 +240,11 @@ pub(crate) async fn finalize(
     else {
         return Ok(());
     };
-    let [TurnInput::UserInput { content, .. }] = input.as_slice() else {
+    let [TurnInput::UserInput { .. }] = input.as_slice() else {
         return Err(CodexErr::InvalidRequest(
             "Guardian expects one review input".to_owned(),
         ));
     };
-    let context = pending.context.clone();
     let model = &step.settings.model_info;
     let history = session.clone_history().await;
     let recovery = session
@@ -235,6 +260,22 @@ pub(crate) async fn finalize(
         ));
     }
     let history_version = history.history_version();
+    // A pre-turn summary can replace the full transcript after delta selection.
+    // Rebuild from the same parent snapshot before applying the final budget.
+    let replay = pending.replay.as_ref().filter(|replay| {
+        replay.history_version != history_version
+            && !super::review_session::has_full_transcript(&history)
+    });
+    let original = if let Some(replay) = replay {
+        replay
+            .rebuild(session, model, &history)
+            .await
+            .map_err(|error| CodexErr::InvalidRequest(error.to_string()))?
+    } else {
+        pending.context.clone()
+    };
+    let mut retained_context = original.retained_instructions();
+    let context = with_known_history_omission(session, original);
     let history = history
         .for_prompt_annotated(
             &model.input_modalities,
@@ -268,7 +309,7 @@ pub(crate) async fn finalize(
     )?;
     // The pending call is budgeted as evidence. Reserve only its replay schema here.
     if let Some(declaration) = &metadata.guardian_replay_tool
-        && let Some(call) = pending.context.pending_tool_call()
+        && let Some(call) = retained_context.pending_tool_call()
     {
         request.tools = Some(crate::client::guardian_replay_tools(
             declaration,
@@ -304,23 +345,17 @@ pub(crate) async fn finalize(
         let reminder = session.budget_reminder_item(&reminder);
         existing = existing.saturating_add(review_input_tokens(&reminder));
     }
-    // Reserve the real input annotations as well as the shared content cost.
-    // Removing optional items can only reduce this metadata. The remaining
-    // margin covers IDs and timestamps assigned when recording the message.
-    let mut framing = session.response_item_from_user_input(content);
-    if let ResponseItem::Message { content, .. } = &mut framing {
-        content.clear();
-    }
     let budget = RequestBudget {
         max_input_tokens: effective_input_token_limit(model, step.turn.config.model_context_window)
             .saturating_sub(super::request_budget::INPUT_TOKEN_MARGIN),
-        existing_context_tokens: existing.saturating_add(review_input_tokens(&framing)),
+        existing_context_tokens: existing,
     };
-    // A fresh session starts with the full current parent window. Keep its checkpoint
-    // and apply the existing final selection instead of compacting and restarting.
-    let history_truncation = if recovery
-        .as_ref()
-        .is_some_and(|recovery| recovery.fresh_parent_checkpoint)
+    // A fresh parent checkpoint or a rebuilt transcript already represents the
+    // full window. Apply final selection without asking for another summary.
+    let history_truncation = if replay.is_some()
+        || recovery
+            .as_ref()
+            .is_some_and(|recovery| recovery.fresh_parent_checkpoint)
     {
         HistoryTruncation::Allow
     } else {
@@ -373,6 +408,11 @@ pub(crate) async fn finalize(
                 );
         }
     }
+    let history_omitted = context.has_omitted_original_history();
+    if history_omitted {
+        retained_context.retain_original_history_omission();
+    }
+    let diagnostic_context = super::diagnostics::capture_context(&context);
     let truncated = std::mem::take(&mut context.truncated);
     let observations = std::mem::take(&mut context.truncations);
     match context.clone().into_annotated_user_inputs() {
@@ -451,6 +491,20 @@ pub(crate) async fn finalize(
     {
         selection.record_truncation(truncated);
     }
+    super::diagnostics::record_context(
+        &codex_diagnostics::harness::DiagnosticsLog::new(&step.turn.config.codex_home),
+        serde_json::json!({
+            "stage": "admitted",
+            "thread_id": step.turn.parent_thread_id.unwrap_or(session.thread_id),
+            "reviewer_thread_id": session.thread_id,
+            "reviewer_turn_id": step.turn.sub_id,
+            "history_version": history_version,
+            "max_input_tokens": budget.max_input_tokens,
+            "existing_context_tokens": budget.existing_context_tokens,
+            "input_items": input.len(),
+        }),
+        diagnostic_context,
+    );
     // Match async classification accounting: one count per component/disposition
     // for this accepted input, with byte totals across all reduction stages.
     let mut truncations: BTreeMap<(&str, &str), (usize, usize)> = BTreeMap::new();
@@ -492,8 +546,14 @@ pub(crate) async fn finalize(
                 );
         }
     }
+    if history_omitted {
+        session
+            .services
+            .thread_extension_data
+            .insert(HistoricalEvidenceOmitted);
+    }
     step.turn.extension_data.insert(RetainedReviewContext {
-        context: pending.context.retained_instructions(),
+        context: retained_context,
         elastic: pending.elastic.clone(),
         history_version,
     });

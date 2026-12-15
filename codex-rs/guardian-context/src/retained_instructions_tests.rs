@@ -190,6 +190,7 @@ fn ordinary_exchanges_keep_roles_and_drop_assistant_context_before_restrictions(
             content: GuardianRootMessage::IncompleteAssistantContext.render(),
             kind: RetainedInstructionKind::HostNotice,
             source: None,
+            diagnostic_origin: None,
         }
     );
     const ASSISTANT_BOUNDARY_BYTES: usize = 3_570;
@@ -226,6 +227,7 @@ fn ordinary_exchanges_keep_roles_and_drop_assistant_context_before_restrictions(
             content: GuardianRootMessage::IncompleteAssistantContext.render(),
             kind: RetainedInstructionKind::HostNotice,
             source: None,
+            diagnostic_origin: None,
         }
     );
     assert!(

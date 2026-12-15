@@ -83,6 +83,8 @@ pub(crate) fn collect_audio_transcript(
         content: TranscriptContent::Text(text.to_owned()),
         // A transcription is distinct evidence from the original user message.
         retained_source: None,
+        // Its turn/call label is evidence provenance, not the identity of an original message
+        diagnostic_origin: None,
     })
 }
 

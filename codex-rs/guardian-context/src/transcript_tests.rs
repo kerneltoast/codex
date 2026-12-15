@@ -305,6 +305,7 @@ fn entry(kind: ConversationTranscriptEntryKind, text: &str) -> ConversationTrans
         content: crate::TranscriptContent::Text(text.to_string()),
         original_bytes: text.len(),
         retained_source: None,
+        diagnostic_origin: None,
     }
 }
 
@@ -745,6 +746,7 @@ fn reused_registry_applies_current_history_sources_and_preserves_originals() {
                 content: crate::TranscriptContent::Text(text.clone()),
                 original_bytes: text.len(),
                 retained_source: None,
+                diagnostic_origin: None,
             }]
         );
     }
@@ -793,6 +795,7 @@ fn reused_registry_applies_current_history_sources_and_preserves_originals() {
             content: crate::TranscriptContent::Text(text.clone()),
             original_bytes: text.len(),
             retained_source: None,
+            diagnostic_origin: None,
         }];
         if include_tool_calls {
             expected.push(ConversationTranscriptEntry {
@@ -802,6 +805,7 @@ fn reused_registry_applies_current_history_sources_and_preserves_originals() {
                 content: crate::TranscriptContent::Text(text.clone()),
                 original_bytes: text.len(),
                 retained_source: None,
+                diagnostic_origin: None,
             });
         }
         expected.push(ConversationTranscriptEntry {
@@ -809,6 +813,7 @@ fn reused_registry_applies_current_history_sources_and_preserves_originals() {
             content: crate::TranscriptContent::Text(text.clone()),
             original_bytes: text.len(),
             retained_source: None,
+            diagnostic_origin: None,
         });
         assert_eq!(transcript_items(&sections[0]), expected);
     }
@@ -1011,6 +1016,7 @@ fn collect_guardian_transcript_entries_includes_recent_tool_calls_and_output() {
             content: crate::TranscriptContent::Text("{\"path\":\"README.md\"}".to_string()),
             original_bytes: "{\"path\":\"README.md\"}".len(),
             retained_source: None,
+            diagnostic_origin: None,
         }
     );
     assert_eq!(
@@ -1020,6 +1026,7 @@ fn collect_guardian_transcript_entries_includes_recent_tool_calls_and_output() {
             content: crate::TranscriptContent::Text("repo is public".to_string()),
             original_bytes: "repo is public".len(),
             retained_source: None,
+            diagnostic_origin: None,
         }
     );
     if let ResponseItem::FunctionCall { namespace, .. } = &mut items[1] {
@@ -1047,6 +1054,7 @@ fn collect_guardian_transcript_entries_includes_recent_tool_calls_and_output() {
                 content: crate::TranscriptContent::Text(oversized_result.clone()),
                 original_bytes: oversized_result.len(),
                 retained_source: None,
+                diagnostic_origin: None,
             }
         );
         assert_eq!(entries.len(), 4);

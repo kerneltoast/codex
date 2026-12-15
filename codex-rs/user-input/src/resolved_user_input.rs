@@ -8,6 +8,7 @@ use codex_file_system::EnvironmentAccess;
 use codex_file_system::GetMetadataOptions;
 use codex_protocol::models::AudioReference;
 use codex_protocol::models::ContentItem;
+use codex_protocol::models::ContentItemMetadata;
 use codex_protocol::models::DEFAULT_IMAGE_DETAIL;
 use codex_protocol::models::ImageDetail;
 use codex_protocol::models::ImageReference;
@@ -238,6 +239,21 @@ impl ResolvedUserInput {
         items: &[Self],
         images: LocalImagePreparation,
     ) -> (ResponseInputItem, HashMap<usize, usize>) {
+        let (message, positions, _) = Self::into_message_with_sources(items, images);
+        (message, positions)
+    }
+
+    /// Tag labels and errors while we can still distinguish them from literal
+    /// input. A failed local read can leave only an error string.
+    pub fn into_message_with_sources(
+        items: &[Self],
+        images: LocalImagePreparation,
+    ) -> (
+        ResponseInputItem,
+        HashMap<usize, usize>,
+        Vec<ContentItemMetadata>,
+    ) {
+        let mut sources = Vec::new();
         let mut image_positions = HashMap::new();
         let mut content = Vec::new();
         let mut image_number = 0;
@@ -313,6 +329,15 @@ impl ResolvedUserInput {
                 }
                 Self::Skill { .. } | Self::Mention { .. } => continue,
             }
+            sources.extend(content[start..].iter().map(|part| {
+                if !matches!(item, Self::Text { .. })
+                    && matches!(part, ContentItem::InputText { .. })
+                {
+                    ContentItemMetadata::harness()
+                } else {
+                    ContentItemMetadata::user()
+                }
+            }));
             if let Some(offset) = content[start..]
                 .iter()
                 .position(|item| matches!(item, ContentItem::InputImage { .. }))
@@ -327,6 +352,7 @@ impl ResolvedUserInput {
                 phase: None,
             },
             image_positions,
+            sources,
         )
     }
 }

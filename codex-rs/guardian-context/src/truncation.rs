@@ -87,6 +87,9 @@ mod tests;
 pub struct TruncationObservation {
     /// Owning source revision, so deduplicated copies do not report evidence loss.
     pub source: Option<codex_history::RetainedSource>,
+    /// Original identity for this reduction, independent of complete delivery proof.
+    /// A source may be shortened and then omitted by a later admission phase.
+    pub diagnostic_origin: Option<crate::DiagnosticOrigin>,
     pub component: &'static str,
     pub original_bytes: usize,
     pub retained_bytes: usize,

@@ -22,6 +22,7 @@ use codex_protocol::protocol::TruncationPolicy;
 use super::input_budget::PreparedReviewContext;
 use super::input_budget::RetainedReviewContext;
 use crate::context::ContextualUserFragment;
+use crate::context::GuardianBudgetOmission;
 use crate::context::GuardianRetainedInstructions;
 use crate::context_manager::estimate_item_token_count;
 use crate::session::session::Session;
@@ -93,7 +94,7 @@ pub(crate) async fn prepare_prompt(
                 .await,
         )
         .map_err(|error| CodexErr::InvalidRequest(error.to_string()))?;
-        let context = context
+        let mut context = context
             .enforce_budget(
                 RequestBudget {
                     max_input_tokens: maximum,
@@ -113,8 +114,11 @@ pub(crate) async fn prepare_prompt(
                     error => CodexErr::InvalidRequest(error.to_string()),
                 }
             })?;
+        let omissions = context.take_original_history_omission();
         let mut messages = context.into_annotated_messages();
-        for envelope in &mut messages {
+        let instruction_messages = messages.len();
+        messages.extend(omissions.into_annotated_messages());
+        for (index, envelope) in messages.iter_mut().enumerate() {
             let message = &mut envelope.item;
             // The native action and its evidence-only output need no text annotations.
             if matches!(
@@ -136,6 +140,13 @@ pub(crate) async fn prepare_prompt(
                             "expected restored Guardian text".to_owned(),
                         ));
                     };
+                    if index >= instruction_messages {
+                        return Ok(AnnotatedContent::text(
+                            text,
+                            GuardianBudgetOmission.content_kind(),
+                            ContentItemMetadata::harness(),
+                        ));
+                    }
                     // Elastic text has already passed allocation and delivery chunking.
                     if retained.elastic.is_some() {
                         return Ok(AnnotatedContent::text(
