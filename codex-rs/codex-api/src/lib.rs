@@ -48,6 +48,7 @@ pub use crate::common::RawMemory;
 pub use crate::common::RawMemoryMetadata;
 pub use crate::common::Reasoning;
 pub use crate::common::ReasoningContext;
+pub use crate::common::ReasoningMode;
 pub use crate::common::ReasoningRemovalReason;
 pub use crate::common::ReasoningSummaryDelivery;
 pub use crate::common::ResponseCreateWsRequest;

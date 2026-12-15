@@ -210,7 +210,8 @@ fn collect_resume_override_mismatches(
         ));
     }
     if let Some(requested_provider) = request.model_provider.as_deref()
-        && requested_provider != config_snapshot.model_provider_id
+        && codex_model_provider_info::canonical_model_provider_id(requested_provider)
+            != config_snapshot.model_provider_id
     {
         mismatch_details.push(format!(
             "model_provider requested={requested_provider} active={}",
@@ -1940,6 +1941,7 @@ impl ThreadRequestProcessor {
             disabled_plugin_ids: config_snapshot.disabled_plugin_ids,
             model: config_snapshot.model,
             model_provider: config_snapshot.model_provider_id,
+            model_pro_reasoning: config_snapshot.model_pro_reasoning.then_some(true),
             service_tier: config_snapshot.service_tier,
             cwd,
             runtime_workspace_roots: LegacyAppPathString::from_abs_paths(
@@ -4575,6 +4577,7 @@ impl ThreadRequestProcessor {
         let restore_service_tier =
             typesafe_overrides.service_tier.is_none() && !has_override("service_tier");
         let restore_summary = !has_override("model_reasoning_summary");
+        let restore_pro_reasoning = !has_override("model_pro_reasoning");
         let restore_personality =
             typesafe_overrides.personality.is_none() && !has_override("personality");
         let persisted_settings = match &thread_history {
@@ -4657,6 +4660,9 @@ impl ThreadRequestProcessor {
             config.model_reasoning_effort = None;
         }
         if let Some(settings) = persisted_model_settings {
+            if restore_pro_reasoning && let Some(enabled) = settings.model_pro_reasoning {
+                config.model_pro_reasoning = enabled;
+            }
             if restore_service_tier {
                 config.service_tier.clone_from(&settings.service_tier);
             }
@@ -4870,6 +4876,7 @@ impl ThreadRequestProcessor {
                     disabled_plugin_ids: config_snapshot.disabled_plugin_ids,
                     model: session_configured.model,
                     model_provider: session_configured.model_provider_id,
+                    model_pro_reasoning: config_snapshot.model_pro_reasoning.then_some(true),
                     service_tier: session_configured.service_tier,
                     cwd: thread_cwd_for_api(&session_configured.cwd)?,
                     runtime_workspace_roots: LegacyAppPathString::from_abs_paths(
@@ -5869,7 +5876,7 @@ impl ThreadRequestProcessor {
                 cli_overrides.insert("windows.sandbox".to_string(), serde_json::json!(mode));
             }
         }
-        let request_overrides = if cli_overrides.is_empty() {
+        let mut request_overrides = if cli_overrides.is_empty() {
             None
         } else {
             Some(cli_overrides)
@@ -5900,12 +5907,17 @@ impl ThreadRequestProcessor {
                 .is_some_and(|overrides| overrides.contains_key("approvals_reviewer"));
         let restore_permission_profile =
             !has_permission_override(request_overrides.as_ref(), &typesafe_overrides);
-        let needs_latest_settings =
-            restore_approval_policy || restore_approvals_reviewer || restore_permission_profile;
+        let restore_pro_reasoning = !request_overrides
+            .as_ref()
+            .is_some_and(|values| values.contains_key("model_pro_reasoning"));
+        let needs_latest_settings = restore_approval_policy
+            || restore_approvals_reviewer
+            || restore_permission_profile
+            || restore_pro_reasoning;
         let loaded_parent_settings = if paginated_source && needs_latest_settings {
             if let Some(parent) = loaded_parent.as_ref() {
                 let snapshot = parent.thread_settings_snapshot().await;
-                Some(PersistedResumeSettings::from(&snapshot))
+                Some(snapshot)
             } else {
                 None
             }
@@ -5932,24 +5944,35 @@ impl ThreadRequestProcessor {
         };
         // The fork cutoff can remove the only TurnContext that records the selected version.
         // Recover it from the untrimmed source or live parent, independently of permission overrides.
-        let source_multi_agent_version = InitialHistory::Resumed(ResumedHistory {
+        let untrimmed_source_history = InitialHistory::Resumed(ResumedHistory {
             history_revision: None,
             conversation_id: source_thread_id,
             history: Arc::clone(latest_context.as_ref().unwrap_or(&source_history_items)),
             rollout_path: source_thread.rollout_path.clone(),
-        })
-        .get_multi_agent_version()
-        .or_else(|| {
-            loaded_parent
+        });
+        let source_multi_agent_version = untrimmed_source_history
+            .get_multi_agent_version()
+            .or_else(|| {
+                loaded_parent
+                    .as_ref()
+                    .and_then(|parent| parent.multi_agent_version())
+            });
+        let history = untrimmed_source_history.get_rollout_items();
+        if restore_pro_reasoning {
+            let selected = loaded_parent_settings
                 .as_ref()
-                .and_then(|parent| parent.multi_agent_version())
-        });
-        let persisted_settings = loaded_parent_settings.or_else(|| {
-            let history = latest_context
-                .as_deref()
-                .unwrap_or_else(|| source_history_items.as_ref());
-            PersistedResumeSettings::from_history(history, source_thread_id)
-        });
+                .or_else(|| untrimmed_source_history.resumed_thread_settings())
+                .and_then(|settings| settings.model_pro_reasoning);
+            if let Some(enabled) = selected {
+                request_overrides
+                    .get_or_insert_with(HashMap::new)
+                    .insert("model_pro_reasoning".to_owned(), enabled.into());
+            }
+        }
+        let persisted_settings = loaded_parent_settings
+            .as_ref()
+            .map(PersistedResumeSettings::from)
+            .or_else(|| PersistedResumeSettings::from_history(history, source_thread_id));
         if let Some(persisted_settings) = persisted_settings {
             if restore_approval_policy {
                 typesafe_overrides.approval_policy = Some(persisted_settings.approval_policy);
@@ -5968,11 +5991,14 @@ impl ThreadRequestProcessor {
             *options
         } else {
             // Derive a Config using the same logic as new conversation, honoring overrides if provided.
-            let config = self
+            let mut config = self
                 .config_manager
                 .load_for_cwd(request_overrides, typesafe_overrides, history_cwd)
                 .await
                 .map_err(|err| config_load_error(&err))?;
+            if restore_pro_reasoning {
+                config.restore_legacy_pro_reasoning(&source_thread.model_provider);
+            }
             StartThreadOptions {
                 client_mcp_extensions,
                 ..StartThreadOptions::new(config)
@@ -6266,6 +6292,7 @@ impl ThreadRequestProcessor {
             disabled_plugin_ids: config_snapshot.disabled_plugin_ids,
             model: config_snapshot.model.clone(),
             model_provider: session_configured.model_provider_id,
+            model_pro_reasoning: config_snapshot.model_pro_reasoning.then_some(true),
             service_tier: config_snapshot.service_tier.clone(),
             cwd: thread_cwd_for_api(&session_configured.cwd)?,
             runtime_workspace_roots: LegacyAppPathString::from_abs_paths(
@@ -6412,6 +6439,19 @@ impl ThreadRequestProcessor {
             None if parent_scoped => None,
             None => Some(vec![self.config.model_provider_id.clone()]),
         };
+        // A canonical OpenAI lookup also finds threads recorded by previous fork versions
+        let model_provider_filter = model_provider_filter.map(|mut providers| {
+            if providers
+                .iter()
+                .any(|id| id == codex_model_provider_info::OPENAI_PROVIDER_ID)
+                && !providers
+                    .iter()
+                    .any(|id| id == codex_model_provider_info::LEGACY_OPENAI_PRO_PROVIDER_ID)
+            {
+                providers.push(codex_model_provider_info::LEGACY_OPENAI_PRO_PROVIDER_ID.to_owned());
+            }
+            providers
+        });
         let (allowed_sources_vec, source_kind_filter) = if parent_scoped && source_kinds.is_none() {
             (Vec::new(), None)
         } else {

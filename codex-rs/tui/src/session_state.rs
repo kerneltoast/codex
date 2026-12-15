@@ -106,6 +106,7 @@ pub(crate) struct ThreadSessionState {
     pub(crate) thread_name: Option<String>,
     pub(crate) model: String,
     pub(crate) model_provider_id: String,
+    pub(crate) model_pro_reasoning: bool,
     pub(crate) service_tier: Option<String>,
     /// Only server responses and notifications populate this. The execution fields below
     /// may include local overrides or defaults borrowed from another thread.

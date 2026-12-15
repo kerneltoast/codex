@@ -12158,6 +12158,13 @@ class ThreadSettings(BaseModel):
     ] = []
     effort: ReasoningEffort | None = None
     model: str
+    model_pro_reasoning: Annotated[
+        bool | None,
+        Field(
+            alias="modelProReasoning",
+            description="Whether Pro reasoning has been selected for compatible OpenAI models",
+        ),
+    ] = None
     model_provider: Annotated[str, Field(alias="modelProvider")]
     personality: Annotated[
         Personality | None,
@@ -12793,6 +12800,7 @@ class Config(BaseModel):
     model_auto_compact_token_limit: int | None = None
     model_auto_compact_token_limit_scope: AutoCompactTokenLimitScope | None = None
     model_context_window: int | None = None
+    model_pro_reasoning: bool | None = None
     model_provider: str | None = None
     model_reasoning_effort: ReasoningEffort | None = None
     model_reasoning_summary: ReasoningSummary | None = None
@@ -14532,6 +14540,13 @@ class ThreadForkResponse(BaseModel):
         ),
     ] = []
     model: str
+    model_pro_reasoning: Annotated[
+        bool | None,
+        Field(
+            alias="modelProReasoning",
+            description="Whether Pro reasoning has been selected for compatible OpenAI models",
+        ),
+    ] = None
     model_provider: Annotated[str, Field(alias="modelProvider")]
     reasoning_effort: Annotated[ReasoningEffort | None, Field(alias="reasoningEffort")] = None
     sandbox: Annotated[
@@ -14629,6 +14644,13 @@ class ThreadResumeResponse(BaseModel):
         ),
     ] = None
     model: str
+    model_pro_reasoning: Annotated[
+        bool | None,
+        Field(
+            alias="modelProReasoning",
+            description="Whether Pro reasoning has been selected for compatible OpenAI models",
+        ),
+    ] = None
     model_provider: Annotated[str, Field(alias="modelProvider")]
     reasoning_effort: Annotated[ReasoningEffort | None, Field(alias="reasoningEffort")] = None
     sandbox: Annotated[
@@ -14711,6 +14733,13 @@ class ThreadStartResponse(BaseModel):
         ),
     ] = []
     model: str
+    model_pro_reasoning: Annotated[
+        bool | None,
+        Field(
+            alias="modelProReasoning",
+            description="Whether Pro reasoning has been selected for compatible OpenAI models",
+        ),
+    ] = None
     model_provider: Annotated[str, Field(alias="modelProvider")]
     reasoning_effort: Annotated[ReasoningEffort | None, Field(alias="reasoningEffort")] = None
     sandbox: Annotated[

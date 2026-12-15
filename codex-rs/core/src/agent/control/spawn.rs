@@ -434,17 +434,37 @@ impl LocalAgentControl {
         if let Some(model) = stored_model {
             config.model = Some(model);
         }
+        if let Some(enabled) = initial_history
+            .get_rollout_items()
+            .iter()
+            .rev()
+            .find_map(|item| match item {
+                codex_rollout::RolloutItem::EventMsg {
+                    event: codex_protocol::protocol::EventMsg::ThreadSettingsApplied(event),
+                    ..
+                } if event.thread_id == Some(thread_id) => {
+                    event.thread_settings.model_pro_reasoning
+                }
+                _ => None,
+            })
+        {
+            config.model_pro_reasoning = enabled;
+        } else {
+            config.restore_legacy_pro_reasoning(&stored_model_provider);
+        }
+        let stored_model_provider =
+            codex_model_provider_info::canonical_model_provider_id(&stored_model_provider);
         if config.model_provider_id != stored_model_provider {
             config.model_provider = config
                 .model_providers
-                .get(&stored_model_provider)
+                .get(stored_model_provider)
                 .cloned()
                 .ok_or_else(|| {
                     CodexErr::InvalidRequest(format!(
                         "Model provider `{stored_model_provider}` not found"
                     ))
                 })?;
-            config.model_provider_id = stored_model_provider;
+            config.model_provider_id = stored_model_provider.to_owned();
         }
         let parent_thread_id = owner_thread_id
             .or_else(|| initial_history.get_resumed_parent_thread_id())

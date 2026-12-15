@@ -28,6 +28,7 @@ use codex_model_provider_info::GCP_PROVIDER_ID;
 use codex_model_provider_info::LEGACY_OLLAMA_CHAT_PROVIDER_ID;
 use codex_model_provider_info::ModelProviderInfo;
 use codex_model_provider_info::built_in_model_providers;
+use codex_model_provider_info::canonical_model_provider_id;
 use codex_model_provider_info::uses_builtin_auth;
 use std::collections::HashMap;
 
@@ -87,9 +88,11 @@ fn provider_edits(
     let (provider_id, mut fields) = match &params.settings {
         ProviderSettingsPatch::CustomGateway(patch) => {
             let target = patch.provider_id.as_deref();
-            if target
-                .is_some_and(|id| builtins.contains_key(id) || id == LEGACY_OLLAMA_CHAT_PROVIDER_ID)
-            {
+            let reserved = |id: &str| {
+                id == LEGACY_OLLAMA_CHAT_PROVIDER_ID
+                    || builtins.contains_key(canonical_model_provider_id(id))
+            };
+            if target.is_some_and(reserved) {
                 return Err(invalid(
                     "A custom provider or gateway cannot use a built-in provider ID.",
                 ));
@@ -114,7 +117,7 @@ fn provider_edits(
                     .required_model_provider()
                     .or_else(|| effective.get("model_provider")?.as_str());
                 allocate_custom_id(name, |id| {
-                    builtins.contains_key(id)
+                    reserved(id)
                         || configured.is_some_and(|table| table.get(id).is_some())
                         || default_id == Some(id)
                 })
@@ -279,7 +282,7 @@ fn allocate_custom_id(name: &str, is_taken: impl Fn(&str) -> bool) -> String {
     let stem = if slug.is_empty() { "custom" } else { &slug };
     let mut id = stem.to_owned();
     let mut suffix = 2;
-    while id == LEGACY_OLLAMA_CHAT_PROVIDER_ID || is_taken(&id) {
+    while is_taken(&id) {
         id = format!("{stem}-{suffix}");
         suffix += 1;
     }

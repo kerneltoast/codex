@@ -37,6 +37,7 @@ use codex_model_provider_info::AMAZON_BEDROCK_PROVIDER_ID;
 use codex_model_provider_info::AMAZON_BEDROCK_RUNTIME_PROVIDER_ID;
 use codex_model_provider_info::GCP_PROVIDER_ID;
 use codex_model_provider_info::LEGACY_OLLAMA_CHAT_PROVIDER_ID;
+use codex_model_provider_info::LEGACY_OPENAI_PRO_PROVIDER_ID;
 use codex_model_provider_info::LMSTUDIO_OSS_PROVIDER_ID;
 use codex_model_provider_info::ModelProviderInfo;
 use codex_model_provider_info::OLLAMA_CHAT_PROVIDER_REMOVED_ERROR;
@@ -64,11 +65,12 @@ use serde::Serialize;
 use serde::de::Error as SerdeError;
 use serde_json::Value as JsonValue;
 
-const RESERVED_MODEL_PROVIDER_IDS: [&str; 6] = [
+const RESERVED_MODEL_PROVIDER_IDS: [&str; 7] = [
     AMAZON_BEDROCK_PROVIDER_ID,
     AMAZON_BEDROCK_RUNTIME_PROVIDER_ID,
     GCP_PROVIDER_ID,
     OPENAI_PROVIDER_ID,
+    LEGACY_OPENAI_PRO_PROVIDER_ID,
     OLLAMA_OSS_PROVIDER_ID,
     LMSTUDIO_OSS_PROVIDER_ID,
 ];
@@ -416,6 +418,8 @@ pub struct ConfigToml {
     pub show_raw_agent_reasoning: Option<bool>,
 
     pub model_reasoning_effort: Option<ReasoningEffort>,
+    /// Request Pro reasoning on compatible OpenAI models
+    pub model_pro_reasoning: Option<bool>,
     pub plan_mode_reasoning_effort: Option<ReasoningEffort>,
     pub model_reasoning_summary: Option<ReasoningSummary>,
     /// Optional verbosity control for GPT-5 models (Responses API `text.verbosity`).
@@ -973,7 +977,10 @@ pub fn validate_reserved_model_provider_ids(
     let mut conflicts = model_providers
         .keys()
         .filter(|key| {
-            if key.as_str() == "openai" {
+            if matches!(
+                key.as_str(),
+                OPENAI_PROVIDER_ID | LEGACY_OPENAI_PRO_PROVIDER_ID
+            ) {
                 let provider = &model_providers[*key];
                 return provider
                     != &ModelProviderInfo {
@@ -1021,8 +1028,10 @@ pub fn validate_model_providers(
         if !matches!(
             key.as_str(),
             AMAZON_BEDROCK_PROVIDER_ID | AMAZON_BEDROCK_RUNTIME_PROVIDER_ID | GCP_PROVIDER_ID
-        ) && key != "openai"
-            && provider.name.trim().is_empty()
+        ) && !matches!(
+            key.as_str(),
+            OPENAI_PROVIDER_ID | LEGACY_OPENAI_PRO_PROVIDER_ID
+        ) && provider.name.trim().is_empty()
         {
             return Err(format!(
                 "model_providers.{key}: provider name must not be empty"

@@ -134,8 +134,8 @@ impl ChatWidget {
         let current_label = presets
             .iter()
             .find(|preset| preset.model.as_str() == current_model)
-            .map(|preset| preset.display_name.clone())
-            .unwrap_or_else(|| self.model_display_name_for(&current_model).to_string());
+            .map(|preset| self.model_label(&preset.model, &preset.display_name))
+            .unwrap_or_else(|| self.model_display_name_for(&current_model));
 
         let (mut auto_presets, other_presets): (Vec<ModelPreset>, Vec<ModelPreset>) = presets
             .into_iter()
@@ -178,7 +178,7 @@ impl ChatWidget {
                     )
                 };
                 SelectionItem {
-                    name: preset.display_name.clone(),
+                    name: self.model_label(&preset.model, &preset.display_name),
                     description,
                     is_current: model.as_str() == current_model,
                     secondary_action: if requires_advanced_selection {
@@ -302,7 +302,7 @@ impl ChatWidget {
                 }));
             })];
             items.push(SelectionItem {
-                name: preset.display_name.clone(),
+                name: self.model_label(&preset.model, &preset.display_name),
                 description,
                 is_current,
                 secondary_action: direct_effort.and_then(|effort| {
@@ -576,7 +576,7 @@ impl ChatWidget {
             .then(|| default_effort.clone());
 
         let model_slug = preset.model.to_string();
-        let model_label = preset.display_name.clone();
+        let model_label = self.model_label(&preset.model, &preset.display_name);
         let (current_model, current_effort) = self.selected_model_and_effort();
         let is_current_model = current_model == preset.model;
         let highlight_choice = if is_current_model {

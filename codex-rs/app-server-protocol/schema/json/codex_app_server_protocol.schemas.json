@@ -10477,6 +10477,12 @@
               "null"
             ]
           },
+          "model_pro_reasoning": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "model_provider": {
             "type": [
               "string",
@@ -24422,6 +24428,13 @@
           "model": {
             "type": "string"
           },
+          "modelProReasoning": {
+            "description": "Whether Pro reasoning has been selected for compatible OpenAI models",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "modelProvider": {
             "type": "string"
           },
@@ -27299,6 +27312,13 @@
           "model": {
             "type": "string"
           },
+          "modelProReasoning": {
+            "description": "Whether Pro reasoning has been selected for compatible OpenAI models",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "modelProvider": {
             "type": "string"
           },
@@ -27807,6 +27827,13 @@
           "model": {
             "type": "string"
           },
+          "modelProReasoning": {
+            "description": "Whether Pro reasoning has been selected for compatible OpenAI models",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "modelProvider": {
             "type": "string"
           },
@@ -28087,6 +28114,13 @@
           },
           "model": {
             "type": "string"
+          },
+          "modelProReasoning": {
+            "description": "Whether Pro reasoning has been selected for compatible OpenAI models",
+            "type": [
+              "boolean",
+              "null"
+            ]
           },
           "modelProvider": {
             "type": "string"

@@ -3673,6 +3673,7 @@ async fn thread_session_state_from_thread_start_response(
         // Even a confirmed built-in profile can inherit managed read denials.
         Arc::make_mut(confirmed).block_directory_fork = true;
     }
+    session.model_pro_reasoning = response.model_pro_reasoning.unwrap_or(false);
     session.daybreak_enabled = response
         .thread
         .daybreak_enabled
@@ -3719,6 +3720,7 @@ async fn thread_session_from_resume_response(
     )
     .await?;
     session.collaboration_mode = response.collaboration_mode.clone().map(Box::new);
+    session.model_pro_reasoning = response.model_pro_reasoning.unwrap_or(false);
     session.daybreak_enabled = response.thread.daybreak_enabled.unwrap_or(false);
     Ok(session)
 }
@@ -3756,6 +3758,7 @@ async fn thread_session_state_from_thread_fork_response(
         local_settings,
     )
     .await?;
+    session.model_pro_reasoning = response.model_pro_reasoning.unwrap_or(false);
     session.daybreak_enabled = response.thread.daybreak_enabled.unwrap_or(false);
     Ok(session)
 }
@@ -3867,6 +3870,7 @@ async fn thread_session_state_from_thread_response(
         thread_name,
         model,
         model_provider_id,
+        model_pro_reasoning: false,
         service_tier,
         approval_policy,
         approvals_reviewer,
@@ -6042,6 +6046,7 @@ mod tests {
             },
             model: "gpt-5.5".to_string(),
             model_provider: "openai".to_string(),
+            model_pro_reasoning: None,
             service_tier: None,
             cwd: test_path_buf("/tmp/project").abs().into(),
             runtime_workspace_roots: vec![

@@ -18,11 +18,13 @@ use codex_config::LoaderOverrides;
 use codex_model_provider_info::AMAZON_BEDROCK_PROVIDER_ID;
 use codex_model_provider_info::AMAZON_BEDROCK_RUNTIME_PROVIDER_ID;
 use codex_model_provider_info::GCP_PROVIDER_ID;
+use codex_model_provider_info::LEGACY_OPENAI_PRO_PROVIDER_ID;
 use codex_model_provider_info::LMSTUDIO_OSS_PROVIDER_ID;
 use codex_model_provider_info::ModelProviderInfo;
 use codex_model_provider_info::OLLAMA_OSS_PROVIDER_ID;
 use codex_model_provider_info::OPENAI_PROVIDER_ID;
 use codex_model_provider_info::built_in_model_providers;
+use codex_model_provider_info::canonical_model_provider_id;
 use codex_model_provider_info::uses_builtin_auth;
 use std::collections::BTreeSet;
 
@@ -136,7 +138,7 @@ impl ConfigManager {
             });
         let ids: BTreeSet<_> = configured
             .into_iter()
-            .flat_map(|table| table.keys().map(String::as_str))
+            .flat_map(|table| table.keys().map(|key| canonical_model_provider_id(key)))
             // Local OSS built-ins cannot have configured provider tables.
             .filter(|id| !matches!(*id, OLLAMA_OSS_PROVIDER_ID | LMSTUDIO_OSS_PROVIDER_ID))
             .chain([OPENAI_PROVIDER_ID])
@@ -147,7 +149,13 @@ impl ConfigManager {
             .map(|id| {
                 summarize_provider(
                     id,
-                    configured.and_then(|table| table.get(id)),
+                    configured.and_then(|table| {
+                        table.get(id).or_else(|| {
+                            (id == OPENAI_PROVIDER_ID)
+                                .then(|| table.get(LEGACY_OPENAI_PRO_PROVIDER_ID))
+                                .flatten()
+                        })
+                    }),
                     builtins.get(id),
                     &effective,
                     &layers,
@@ -157,7 +165,7 @@ impl ConfigManager {
             .collect();
         Ok(ModelProviderListResponse {
             data,
-            default_provider_id: default_id.to_owned(),
+            default_provider_id: canonical_model_provider_id(default_id).to_owned(),
             can_change_default,
         })
     }

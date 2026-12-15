@@ -56,6 +56,7 @@ impl App {
                 session.default_environment_cwd = None;
                 session.collaboration_mode = None;
                 session.daybreak_enabled = false;
+                session.model_pro_reasoning = false;
             }
             session
         } else {
@@ -72,6 +73,7 @@ impl App {
                 thread_name: None,
                 model: self.chat_widget.current_model().to_string(),
                 model_provider_id: self.config.model_provider_id.clone(),
+                model_pro_reasoning: false,
                 service_tier: self.chat_widget.current_service_tier().map(str::to_string),
                 approval_policy: AskForApproval::from(
                     self.config.permissions.approval_policy.value(),
@@ -186,6 +188,7 @@ mod tests {
             thread_name: None,
             model: "gpt-test".to_string(),
             model_provider_id: "test-provider".to_string(),
+            model_pro_reasoning: false,
             service_tier: None,
             approval_policy: AskForApproval::Never,
             approvals_reviewer: ApprovalsReviewer::User,

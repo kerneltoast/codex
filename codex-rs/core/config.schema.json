@@ -1664,6 +1664,10 @@
           ],
           "description": "Optional path to a file containing model instructions."
         },
+        "model_pro_reasoning": {
+          "description": "Request Pro reasoning on compatible OpenAI models",
+          "type": "boolean"
+        },
         "model_provider": {
           "description": "The key in the `model_providers` map identifying the [`ModelProviderInfo`] to use.",
           "type": "string"
@@ -9542,6 +9546,10 @@
       "maximum": 100.0,
       "minimum": 0.0,
       "type": "integer"
+    },
+    "model_pro_reasoning": {
+      "description": "Request Pro reasoning on compatible OpenAI models",
+      "type": "boolean"
     },
     "model_provider": {
       "description": "Provider to use from the model_providers map.",

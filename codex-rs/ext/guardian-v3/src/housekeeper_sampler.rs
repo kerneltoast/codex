@@ -309,6 +309,7 @@ impl HousekeeperSampler {
             parallel_tool_calls: false,
             reasoning: Some(Reasoning {
                 effort: Some(ReasoningEffort::Low),
+                mode: None,
                 summary: None,
                 context: self
                     .model

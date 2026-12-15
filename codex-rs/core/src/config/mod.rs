@@ -107,10 +107,12 @@ use codex_model_provider::ProviderCapabilities;
 use codex_model_provider_info::GCP_PROVIDER_ID;
 use codex_model_provider_info::GatewayOAuthConfig;
 use codex_model_provider_info::LEGACY_OLLAMA_CHAT_PROVIDER_ID;
+use codex_model_provider_info::LEGACY_OPENAI_PRO_PROVIDER_ID;
 use codex_model_provider_info::ModelProviderInfo;
 use codex_model_provider_info::OLLAMA_CHAT_PROVIDER_REMOVED_ERROR;
 use codex_model_provider_info::OPENAI_PROVIDER_ID;
 use codex_model_provider_info::built_in_model_providers;
+use codex_model_provider_info::canonical_model_provider_id;
 use codex_model_provider_info::merge_configured_model_providers;
 use codex_models_manager::ModelsManagerConfig;
 use codex_prompts::ResolvedModelMessages;
@@ -198,6 +200,7 @@ mod permission_path;
 mod permission_profile_catalog;
 mod permission_profile_selection;
 mod permissions;
+mod pro_reasoning;
 mod requirements;
 mod resolved_permission_profile;
 pub(crate) use guardian_policy::resolve_guardian_policy_text;
@@ -1129,6 +1132,7 @@ pub struct Config {
     /// Value to use for `reasoning.effort` when making a request using the
     /// Responses API.
     pub model_reasoning_effort: Option<ReasoningEffort>,
+    pub model_pro_reasoning: bool,
     /// Optional Plan-mode-specific reasoning effort override used by the TUI.
     ///
     /// When unset, Plan mode uses the built-in Plan preset default (currently
@@ -4370,10 +4374,18 @@ impl Config {
         }
 
         model_providers.retain(|id, _| requirements_toml.allows_model_provider(id));
+        // A client can send the canonical OpenAI provider ID back to the app server
+        // without overriding the Pro default from its config file.
+        let configured_legacy_pro = cfg.model_provider.as_deref() == Some(LEGACY_OPENAI_PRO_PROVIDER_ID);
         let mut model_provider_id = config_layer_stack.required_model_provider().map(str::to_string)
             .or(model_provider)
             .or(cfg.model_provider)
             .unwrap_or_else(|| OPENAI_PROVIDER_ID.to_owned());
+        let model_pro_reasoning = cfg.model_pro_reasoning.unwrap_or(
+            model_provider_id == LEGACY_OPENAI_PRO_PROVIDER_ID
+                || (model_provider_id == OPENAI_PROVIDER_ID && configured_legacy_pro),
+        );
+        model_provider_id = canonical_model_provider_id(&model_provider_id).to_owned();
         // A saved selection can name a provider defined only by the required server.
         // Use the local default to fetch policy. Sessions require the applied bundle
         // and resolve the original selection again against its providers.
@@ -5078,6 +5090,7 @@ impl Config {
                 .and_then(|auto_review| auto_review.circuit_break_action)
                 .unwrap_or_default(),
             model_reasoning_effort: cfg.model_reasoning_effort,
+            model_pro_reasoning,
             plan_mode_reasoning_effort: cfg.plan_mode_reasoning_effort,
             model_reasoning_summary: cfg.model_reasoning_summary,
             model_catalog,

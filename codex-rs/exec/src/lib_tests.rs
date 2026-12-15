@@ -958,6 +958,7 @@ fn sample_thread_start_response() -> ThreadStartResponse {
         },
         model: "gpt-5.4".to_string(),
         model_provider: "openai".to_string(),
+        model_pro_reasoning: None,
         service_tier: None,
         cwd: test_path_buf("/tmp").abs().into(),
         runtime_workspace_roots: Vec::new(),

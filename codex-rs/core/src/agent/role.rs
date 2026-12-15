@@ -35,6 +35,7 @@ struct AgentRoleOverrides {
     developer_instructions: Option<String>,
     model: Option<String>,
     model_reasoning_effort: Option<ReasoningEffort>,
+    model_pro_reasoning: Option<bool>,
     model_reasoning_summary: Option<ReasoningSummary>,
     model_verbosity: Option<Verbosity>,
     personality: Option<Personality>,
@@ -78,6 +79,7 @@ async fn apply_role_to_config_inner(
         developer_instructions: role_config.developer_instructions,
         model: role_config.model,
         model_reasoning_effort: role_config.model_reasoning_effort,
+        model_pro_reasoning: role_config.model_pro_reasoning,
         model_reasoning_summary: role_config.model_reasoning_summary,
         model_verbosity: role_config.model_verbosity,
         personality: role_config.personality,
@@ -189,6 +191,9 @@ mod role_overrides {
         }
         if let Some(effort) = overrides.model_reasoning_effort.clone() {
             next_config.model_reasoning_effort = Some(effort);
+        }
+        if let Some(enabled) = overrides.model_pro_reasoning {
+            next_config.model_pro_reasoning = enabled;
         }
         if let Some(summary) = overrides.model_reasoning_summary {
             next_config.model_reasoning_summary = Some(summary);

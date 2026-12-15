@@ -2033,6 +2033,9 @@ fn thread_config_overrides_from_config(config: &Config) -> Option<HashMap<String
     if let Some(effort) = launch_value(config, "model_reasoning_effort") {
         overrides.insert("model_reasoning_effort".into(), serde_json::json!(effort));
     }
+    if let Some(enabled) = config.launch_pro_reasoning() {
+        overrides.insert("model_pro_reasoning".into(), Value::Bool(enabled));
+    }
     (!overrides.is_empty()).then_some(overrides)
 }
 

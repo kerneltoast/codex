@@ -606,6 +606,12 @@
             "null"
           ]
         },
+        "model_pro_reasoning": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "model_provider": {
           "type": [
             "string",

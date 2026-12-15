@@ -565,7 +565,8 @@ impl ChatWidget {
         let effective = self.effective_collaboration_mode();
         self.bottom_pane
             .stop_ineligible_sparkle(effective.model(), &self.local_settings.tui);
-        self.session_header.set_model(effective.model());
+        let label = self.display_name_for_model(effective.model());
+        self.session_header.set_model(&label);
         self.bottom_pane
             .set_daybreak_command_description(self.daybreak_command_description());
         // Keep composer paste affordances aligned with the currently effective model.
@@ -665,6 +666,7 @@ impl ChatWidget {
         );
         self.current_cwd = cwd;
         self.set_model_provider(&settings.model_provider);
+        self.config.model_pro_reasoning = settings.model_pro_reasoning.unwrap_or(false);
         self.set_daybreak_enabled(self.daybreak_enabled);
         if let Err(err) = self
             .config
@@ -767,15 +769,27 @@ impl ChatWidget {
         self.refresh_model_dependent_surfaces();
     }
 
-    pub(crate) fn model_display_name(&self) -> &str {
+    pub(super) fn model_label(&self, model: &str, name: &str) -> String {
+        if self.config.uses_pro_reasoning(model) && !name.ends_with(" Pro") {
+            format!("{name} Pro")
+        } else {
+            name.to_owned()
+        }
+    }
+
+    pub(super) fn display_name_for_model(&self, model: &str) -> String {
+        self.model_label(model, self.model_catalog.display_name(model))
+    }
+
+    pub(crate) fn model_display_name(&self) -> String {
         self.model_display_name_for(self.current_model())
     }
 
-    pub(super) fn model_display_name_for<'a>(&'a self, model: &'a str) -> &'a str {
+    pub(super) fn model_display_name_for(&self, model: &str) -> String {
         if model.is_empty() {
-            DEFAULT_MODEL_DISPLAY_NAME
+            DEFAULT_MODEL_DISPLAY_NAME.to_owned()
         } else {
-            self.model_catalog.display_name(model)
+            self.display_name_for_model(model)
         }
     }
 

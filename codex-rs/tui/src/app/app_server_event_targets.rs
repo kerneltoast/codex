@@ -271,6 +271,7 @@ pub(super) mod tests {
             active_permission_profile: None,
             model: "gpt-5.4".to_string(),
             model_provider: "openai".to_string(),
+            model_pro_reasoning: None,
             service_tier: None,
             effort: Some(ReasoningEffort::High),
             summary: None,

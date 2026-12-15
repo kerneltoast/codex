@@ -306,6 +306,7 @@ impl SessionConfiguration {
             request_country: self.step_settings.request_country.clone(),
             model: self.step_settings.collaboration_mode.model().to_string(),
             model_provider_id: self.original_config_do_not_use.model_provider_id.clone(),
+            model_pro_reasoning: self.original_config_do_not_use.model_pro_reasoning,
             service_tier: self.step_settings.service_tier.clone(),
             approval_policy: self.step_settings.approval_policy.value(),
             approvals_reviewer: self.step_settings.approvals_reviewer,
@@ -354,6 +355,7 @@ impl SessionConfiguration {
             spawn_service_tier_override: self.step_settings.spawn_service_tier_override.clone(),
             model: self.step_settings.collaboration_mode.model().to_string(),
             model_provider_id: self.original_config_do_not_use.model_provider_id.clone(),
+            model_pro_reasoning: Some(self.original_config_do_not_use.model_pro_reasoning),
             service_tier: self.step_settings.service_tier.clone(),
             approval_policy: self.step_settings.approval_policy.value(),
             approvals_reviewer: self.step_settings.approvals_reviewer,
@@ -2103,6 +2105,7 @@ impl Session {
                     .get::<crate::client::QuoteGuardianReplies>()
                     .is_some(),
             )
+            .with_pro_reasoning(&config)
             .with_budget_policy(budget_policy.clone())
             .with_executed_tool_calls(executed_tool_calls.clone())
             .with_restored_history(matches!(

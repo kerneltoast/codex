@@ -178,7 +178,7 @@ impl App {
         version: &'static str,
     ) -> history_cell::SessionHeaderHistoryCell {
         history_cell::SessionHeaderHistoryCell::new(
-            self.chat_widget.model_display_name().to_string(),
+            self.chat_widget.model_display_name(),
             self.chat_widget.current_reasoning_effort(),
             self.config.cwd.to_path_buf(),
             version,

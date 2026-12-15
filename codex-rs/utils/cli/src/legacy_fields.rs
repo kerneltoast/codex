@@ -1,6 +1,6 @@
 //! Frozen field names from the config schema, including serde aliases, flattened maps,
 //! and accepted fields omitted from the schema. Do not regenerate with new config fields.
-//! The last addition preserves per-launch revocation of MCP helper environment grants.
+//! Explicit exceptions include MCP helper environment grants and Pro reasoning overrides.
 //! `*` matches one map key. `**` denotes an opaque user payload.
 
 pub(super) fn fields(path: &str) -> &'static str {
@@ -22,7 +22,7 @@ pub(super) fn fields(path: &str) -> &'static str {
             mcp_oauth_callback_port mcp_oauth_callback_url mcp_oauth_credentials_store
             mcp_optional_startup_grace_ms mcp_servers memories model model_auto_compact_token_limit
             model_auto_compact_token_limit_scope model_catalog_json model_context_window model_instructions_file
-            model_post_turn_compact_threshold_percent model_provider model_providers model_reasoning_effort
+            model_post_turn_compact_threshold_percent model_pro_reasoning model_provider model_providers model_reasoning_effort
             model_reasoning_summary model_verbosity notice notify openai_base_url orchestrator oss_provider otel
             permissions personality plan_mode_reasoning_effort plugins profile profiles
             project_doc_fallback_filenames project_doc_max_bytes project_root_markers projects realtime
@@ -289,7 +289,7 @@ pub(super) fn fields(path: &str) -> &'static str {
             experimental_use_unified_exec_tool features include_apps_instructions
             include_collaboration_mode_instructions include_environment_context include_environment_context_time
             include_permissions_instructions js_repl_node_module_dirs js_repl_node_path model model_catalog_json
-            model_instructions_file model_provider model_reasoning_effort model_reasoning_summary
+            model_instructions_file model_pro_reasoning model_provider model_reasoning_effort model_reasoning_summary
             model_verbosity oss_provider personality plan_mode_reasoning_effort sandbox_mode service_tier tools
             tui web_search windows",
         "profiles.*.tools" | "tools" => "experimental_request_user_input update_plan web_search",

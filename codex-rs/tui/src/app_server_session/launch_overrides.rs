@@ -86,7 +86,23 @@ impl LaunchOverrides {
                 .get(key)
                 .is_some_and(|origin| is_launch_source(&origin.name))
         };
-        for key in ["model_reasoning_summary", "model_verbosity"] {
+        let legacy_pro = is_launch("model_provider")
+            && effective
+                .get("model_provider")
+                .and_then(toml::Value::as_str)
+                == Some(codex_model_provider_info::LEGACY_OPENAI_PRO_PROVIDER_ID);
+        if is_launch("model_pro_reasoning") || legacy_pro {
+            let enabled = effective
+                .get("model_pro_reasoning")
+                .and_then(toml::Value::as_bool)
+                .unwrap_or(legacy_pro);
+            overrides.insert("model_pro_reasoning".into(), enabled.into());
+        }
+        for key in [
+            "model_reasoning_summary",
+            "model_verbosity",
+            "api_long_context",
+        ] {
             if is_launch(key) {
                 overrides.insert(key.to_string(), serde_json::json!(effective[key]));
             }

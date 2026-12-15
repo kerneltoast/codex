@@ -1075,9 +1075,9 @@ impl ChatWidget {
         }
     }
 
-    fn status_model_display_name(&self) -> String {
+    pub(super) fn status_model_display_name(&self) -> String {
         let (model, _) = self.selected_model_and_effort();
-        self.model_display_name_for(&model).to_owned()
+        self.model_display_name_for(&model)
     }
 
     pub(super) fn accepted_reasoning_effort(&self) -> Option<ReasoningEffortConfig> {

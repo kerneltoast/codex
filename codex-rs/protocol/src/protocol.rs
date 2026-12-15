@@ -2599,6 +2599,10 @@ pub struct ThreadSettingsSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub spawn_service_tier_override: Option<SpawnServiceTierOverride>,
+    /// Whether Pro reasoning has been selected for compatible OpenAI models
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub model_pro_reasoning: Option<bool>,
     pub model: String,
     pub model_provider_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]

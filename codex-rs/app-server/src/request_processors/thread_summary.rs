@@ -86,6 +86,7 @@ pub(super) fn thread_settings_from_config_snapshot(
         ),
         model: config_snapshot.model.clone(),
         model_provider: config_snapshot.model_provider_id.clone(),
+        model_pro_reasoning: config_snapshot.model_pro_reasoning.then_some(true),
         service_tier: config_snapshot.service_tier.clone(),
         effort: config_snapshot.reasoning_effort.clone(),
         summary: config_snapshot.reasoning_summary,

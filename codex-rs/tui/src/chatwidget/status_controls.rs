@@ -271,7 +271,7 @@ impl ChatWidget {
             rate_limit_snapshots.as_slice(),
             self.quota_plan,
             Local::now(),
-            self.model_display_name_for(model),
+            &self.model_display_name_for(model),
             collaboration_mode,
             reasoning_effort_override,
             agents_summary,

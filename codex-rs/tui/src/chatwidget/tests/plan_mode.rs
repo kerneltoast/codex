@@ -28,6 +28,7 @@ fn plan_test_session(thread_id: ThreadId) -> crate::session_state::ThreadSession
         thread_name: None,
         model: "test-model".to_string(),
         model_provider_id: "openai".to_string(),
+        model_pro_reasoning: false,
         service_tier: None,
         approval_policy: AskForApproval::Never,
         approvals_reviewer: ApprovalsReviewer::User,

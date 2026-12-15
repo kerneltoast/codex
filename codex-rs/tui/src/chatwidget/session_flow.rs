@@ -242,6 +242,7 @@ impl ChatWidget {
         if let Ok(native_cwd) = session.cwd.to_abs_path() {
             self.config.cwd = native_cwd;
         }
+        self.config.model_pro_reasoning = session.model_pro_reasoning;
         if previous_thread_id.is_none()
             && let Some(event) = crate::app::provider::refresh_list_if_present(self)
         {
@@ -347,7 +348,7 @@ impl ChatWidget {
                 &self.config,
                 &self.local_settings,
                 &model_for_header,
-                self.model_catalog.display_name(&session.model),
+                &self.display_name_for_model(&session.model),
                 &session,
                 self.show_welcome_banner,
                 startup_tooltip_override,

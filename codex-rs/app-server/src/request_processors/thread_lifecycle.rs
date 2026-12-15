@@ -1333,6 +1333,7 @@ async fn handle_pending_thread_resume_request(
         disabled_plugin_ids,
         model_provider_id,
         service_tier,
+        model_pro_reasoning,
         approval_policy,
         approvals_reviewer,
         active_permission_profile,
@@ -1353,6 +1354,7 @@ async fn handle_pending_thread_resume_request(
         disabled_plugin_ids,
         model,
         model_provider: model_provider_id,
+        model_pro_reasoning: model_pro_reasoning.then_some(true),
         service_tier,
         cwd,
         runtime_workspace_roots: codex_utils_path_uri::LegacyAppPathString::from_abs_paths(

@@ -3504,6 +3504,13 @@
     "model": {
       "type": "string"
     },
+    "modelProReasoning": {
+      "description": "Whether Pro reasoning has been selected for compatible OpenAI models",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
     "modelProvider": {
       "type": "string"
     },

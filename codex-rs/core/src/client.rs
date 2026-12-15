@@ -32,6 +32,7 @@ use std::sync::Mutex as StdMutex;
 use std::sync::OnceLock;
 
 mod http_transport;
+mod pro_reasoning;
 mod response_delivery;
 #[path = "client_tool_metadata.rs"]
 mod tool_metadata;
@@ -376,6 +377,7 @@ pub struct ModelClient {
     quote_guardian_replies: bool,
     usage_attribution_policy: UsageAttributionPolicy,
     state: Arc<ModelClientState>,
+    model_pro_reasoning: bool,
     agent_identity_policy: AgentIdentityAuthPolicy,
     prompt_cache_key_policy: PromptCacheKey,
     session_id_override: Option<String>,
@@ -747,6 +749,7 @@ impl ModelClient {
                 websocket: StdMutex::default(),
                 last_inference_tools: StdMutex::new(None),
             }),
+            model_pro_reasoning: false,
             agent_identity_policy,
             prompt_cache_key_policy: PromptCacheKey::default(),
             session_id_override: None,
@@ -778,8 +781,10 @@ impl ModelClient {
     }
 
     pub(crate) fn reasoning_effort_override_enabled(&self, model_info: &ModelInfo) -> bool {
+        // Send effort directly for Pro, regardless of the base model's update support
         self.state.reasoning_effort_override_enabled
             && self.state.provider.info().is_openai()
+            && !self.uses_pro_reasoning(&model_info.slug)
             && model_info.supports_reasoning_effort_updates
     }
 
@@ -917,7 +922,7 @@ impl ModelClient {
         provider: &mut ModelProviderInfo,
         init: &mut codex_extension_api::ExtensionDataInit,
     ) {
-        provider.supports_websockets &= self.state.provider.info().supports_websockets;
+        provider.supports_websockets &= self.supports_websockets();
         if let Some(fallback) = self.websocket_state().fallback {
             init.insert(fallback);
         }
@@ -1199,6 +1204,7 @@ impl ModelClient {
                 .map(|effort| model_info.resolve_reasoning_effort(effort))
                 .map(|effort| Reasoning {
                     effort: Some(effort),
+                    mode: None,
                     summary: None,
                     context: None,
                 }),
@@ -1314,6 +1320,9 @@ impl ModelClient {
             effort: effort
                 .or_else(|| model_info.default_reasoning_level.clone())
                 .map(|effort| model_info.resolve_reasoning_effort(effort)),
+            mode: self
+                .uses_pro_reasoning(&model_info.slug)
+                .then_some(codex_api::ReasoningMode::Pro),
             summary: (self.state.provider.capabilities().reasoning_summaries
                 && model_info.supports_reasoning_summary_parameter
                 && summary != ReasoningSummaryConfig::None)
@@ -1553,7 +1562,7 @@ impl ModelClient {
     }
 
     fn active_websocket_generation(&self) -> Option<u64> {
-        if !self.state.provider.info().supports_websockets {
+        if !self.supports_websockets() {
             return None;
         }
         let state = self.websocket_state();
@@ -2435,7 +2444,7 @@ impl ResponsesHttpExecutor<'_> {
             }
             let client = ApiResponsesClient::new(
                 transport,
-                with_default_stream_exclusions(client_setup.api_provider),
+                self.client.http_provider(client_setup.api_provider),
                 client_setup.api_auth,
             )
             .with_telemetry(Some(request_telemetry), Some(sse_telemetry));
@@ -3122,7 +3131,7 @@ impl ModelClientSession {
         session_telemetry: &SessionTelemetry,
         err: &CodexErr,
     ) -> bool {
-        if !self.client.state.provider.info().supports_websockets {
+        if !self.client.supports_websockets() {
             return false;
         }
         let activated = {

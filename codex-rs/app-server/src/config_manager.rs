@@ -33,9 +33,11 @@ use codex_model_provider::DEFAULT_CHATGPT_BASE_URL;
 use codex_model_provider_info::AMAZON_BEDROCK_PROVIDER_ID;
 use codex_model_provider_info::AMAZON_BEDROCK_RUNTIME_PROVIDER_ID;
 use codex_model_provider_info::GCP_PROVIDER_ID;
+use codex_model_provider_info::LEGACY_OPENAI_PRO_PROVIDER_ID;
 use codex_model_provider_info::ModelProviderInfo;
 use codex_model_provider_info::OPENAI_PROVIDER_ID;
 use codex_model_provider_info::built_in_model_providers;
+use codex_model_provider_info::canonical_model_provider_id;
 use codex_model_provider_info::merge_configured_model_providers;
 use codex_protocol::config_types::WebSearchMode;
 use codex_protocol::models::BUILT_IN_PERMISSION_PROFILE_DANGER_FULL_ACCESS;
@@ -571,11 +573,19 @@ impl ConfigManager {
         let selection_changed = requirements
             .model_provider
             .as_ref()
-            .is_some_and(|provider_id| provider_id != &current.model_provider_id);
+            .is_some_and(|provider_id| {
+                canonical_model_provider_id(provider_id) != current.model_provider_id
+            });
         let required_provider = requirements
             .model_providers
             .as_ref()
-            .and_then(|providers| providers.get(&current.model_provider_id))
+            .and_then(|providers| {
+                providers.get(&current.model_provider_id).or_else(|| {
+                    (current.model_provider_id == OPENAI_PROVIDER_ID)
+                        .then(|| providers.get(LEGACY_OPENAI_PRO_PROVIDER_ID))
+                        .flatten()
+                })
+            })
             .cloned();
         let required_provider = match required_provider {
             Some(provider)
@@ -799,7 +809,7 @@ impl ConfigManager {
                     validate_provider_selection(config, layers, provider)?;
                 }
                 if let Some(saved) = saved_provider
-                    && saved != requested_provider
+                    && canonical_model_provider_id(saved) != canonical_model_provider_id(requested_provider)
                 {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidInput,
@@ -1138,8 +1148,9 @@ fn validate_provider_selection(
     layers: &ConfigLayerStack,
     provider: &str,
 ) -> std::io::Result<()> {
+    let provider = canonical_model_provider_id(provider);
     if let Some(required) = layers.required_model_provider()
-        && required != provider
+        && canonical_model_provider_id(required) != provider
     {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,

@@ -86,6 +86,38 @@ const MAX_REQUEST_MAX_RETRIES: u64 = 100;
 pub const OPENAI_PROVIDER_NAME: &str = "OpenAI";
 const OPENAI_ACTOR_AUTHORIZATION_HEADER: &str = "x-openai-actor-authorization";
 pub const OPENAI_PROVIDER_ID: &str = "openai";
+pub const LEGACY_OPENAI_PRO_PROVIDER_ID: &str = "openai-pro";
+
+/// Older fork versions encoded Pro reasoning in the provider ID
+pub fn canonical_model_provider_id(id: &str) -> &str {
+    if id == LEGACY_OPENAI_PRO_PROVIDER_ID {
+        OPENAI_PROVIDER_ID
+    } else {
+        id
+    }
+}
+
+/// Whether to request Pro reasoning from the Responses API
+pub fn supports_pro_reasoning(model: &str) -> bool {
+    if matches!(model, "gpt-5.6" | "gpt-5.6-sol") {
+        return true;
+    }
+    let Some(slug) = model.strip_prefix("gpt-") else {
+        return false;
+    };
+    let mut parts = slug.split('-');
+    let version = parts.next().unwrap_or_default();
+
+    // Unlike GPT-6.2 Astra, GPT-6.3 Astra rejects `reasoning.mode`
+    if version == "6.3" && parts.next() == Some("astra") {
+        return false;
+    }
+
+    let (major, minor) = version.split_once('.').unwrap_or((version, "0"));
+    let numeric = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    numeric(major) && major.parse::<u32>().is_ok_and(|major| major >= 6) && numeric(minor)
+}
+
 pub const CHATGPT_CODEX_BASE_URL: &str = "https://chatgpt.com/backend-api/codex";
 pub const AMAZON_BEDROCK_PROVIDER_NAME: &str = "Amazon Bedrock";
 pub const AMAZON_BEDROCK_PROVIDER_ID: &str = "amazon-bedrock";
@@ -825,10 +857,15 @@ pub fn built_in_model_providers(
 /// set of endpoint, authentication, header, and cloud-specific overrides.
 pub fn merge_configured_model_providers(
     mut model_providers: HashMap<String, ModelProviderInfo>,
-    configured_model_providers: HashMap<String, ModelProviderInfo>,
+    mut configured_model_providers: HashMap<String, ModelProviderInfo>,
 ) -> Result<HashMap<String, ModelProviderInfo>, String> {
+    if let Some(legacy) = configured_model_providers.remove(LEGACY_OPENAI_PRO_PROVIDER_ID) {
+        configured_model_providers
+            .entry(OPENAI_PROVIDER_ID.to_owned())
+            .or_insert(legacy);
+    }
     for (key, mut provider) in configured_model_providers {
-        if key == "openai" {
+        if key == OPENAI_PROVIDER_ID {
             // Keep the built-in identity, inference routing, and authentication.
             // Only catalog routing is configurable through this provider entry.
             if let Some(catalog_url) = provider.model_catalog_url.take()
@@ -844,7 +881,9 @@ pub fn merge_configured_model_providers(
                             .is_some_and(|authority| !authority.as_str().contains('@'))
                 });
                 if !allowed {
-                    return Err("model_providers.openai.model_catalog_url must use an allowed ChatGPT host. If you need to use a 3rd party host, configure a custom model_provider".to_string());
+                    return Err(format!(
+                        "model_providers.{key}.model_catalog_url must use an allowed ChatGPT host. If you need to use a 3rd party host, configure a custom model_provider"
+                    ));
                 }
                 built_in_provider.model_catalog_url = Some(catalog_url);
             }
