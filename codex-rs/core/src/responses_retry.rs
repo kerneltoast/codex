@@ -30,6 +30,9 @@ use tokio::time::Instant;
 use tracing::warn;
 
 const LONG_RETRY_WAIT: Duration = Duration::from_secs(10);
+const MAX_CAPACITY_RETRIES: u64 = 60;
+const CAPACITY_RETRY_DELAY: Duration = Duration::from_secs(5);
+
 const INITIAL_CONNECTION_RETRY_DELAY: Duration = Duration::from_secs(5);
 const MAX_CONNECTION_RETRY_DELAY: Duration = Duration::from_secs(60);
 const MAX_POST_TURN_REMOTE_COMPACTION_RETRIES: u64 = 2;
@@ -82,6 +85,7 @@ pub(crate) fn is_terminal_sampling_outcome(error: &CodexErr) -> bool {
 
 pub(crate) struct ResponsesStreamRetryState {
     retries: u64,
+    capacity_retries: u64,
     connection_retries: u64,
     connection_retry_delay: Duration,
 }
@@ -90,6 +94,7 @@ impl Default for ResponsesStreamRetryState {
     fn default() -> Self {
         Self {
             retries: 0,
+            capacity_retries: 0,
             connection_retries: 0,
             connection_retry_delay: INITIAL_CONNECTION_RETRY_DELAY,
         }
@@ -115,6 +120,15 @@ pub(crate) async fn handle_response_stream_error(
     request: ResponsesStreamRequest,
 ) -> Result<(), CodexErr> {
     let turn_context = &step_context.turn;
+    let (operation, phase) = match request {
+        ResponsesStreamRequest::Sampling => (RetryOperation::Sampling, None),
+        ResponsesStreamRequest::LocalCompaction(phase) => {
+            (RetryOperation::LocalCompaction, Some(phase))
+        }
+        ResponsesStreamRequest::RemoteCompactionV2(phase) => {
+            (RetryOperation::RemoteCompactionV2, Some(phase))
+        }
+    };
     if matches!(request, ResponsesStreamRequest::Sampling)
         && matches!(err.details(), CodexErrorDetails::ContentFilter)
     {
@@ -131,15 +145,37 @@ pub(crate) async fn handle_response_stream_error(
         )
         .await;
     }
-    let (operation, phase) = match request {
-        ResponsesStreamRequest::Sampling => (RetryOperation::Sampling, None),
-        ResponsesStreamRequest::LocalCompaction(phase) => {
-            (RetryOperation::LocalCompaction, Some(phase))
+    if matches!(request, ResponsesStreamRequest::Sampling)
+        && matches!(err.details(), CodexErrorDetails::ServerOverloaded)
+        // Guardian has its own overload policy and review deadline
+        && !crate::guardian::is_basic_session_source(&turn_context.session_source)
+    {
+        if retry_state.capacity_retries >= MAX_CAPACITY_RETRIES {
+            remember_retry_advice(sess, turn_context, &err);
+            return Err(err);
         }
-        ResponsesStreamRequest::RemoteCompactionV2(phase) => {
-            (RetryOperation::RemoteCompactionV2, Some(phase))
-        }
-    };
+        retry_state.capacity_retries += 1;
+        let retry_count = retry_state.capacity_retries;
+        let retry_at = err
+            .retry_after()
+            .map(RetryAfter::deadline)
+            .unwrap_or_else(|| Instant::now() + CAPACITY_RETRY_DELAY);
+        sess.send_event(
+            turn_context,
+            EventMsg::StreamError(StreamErrorEvent {
+                message: format!(
+                    "Model at capacity. Retrying... {retry_count}/{MAX_CAPACITY_RETRIES}"
+                ),
+                codex_error_info: Some(err.to_codex_protocol_error()),
+                additional_details: Some(err.to_string()),
+            }),
+        )
+        .await;
+        let delay = retry_at.saturating_duration_since(Instant::now());
+        codex_client::record_retry!(retry_count, delay, operation);
+        tokio::time::sleep_until(retry_at).await;
+        return Ok(());
+    }
     let retry_count = retry_state.retries.saturating_add(1);
     let Some(delay) = err.retry_delay(retry_count) else {
         return Err(err);
@@ -237,13 +273,17 @@ pub(crate) async fn handle_response_stream_error(
         return Ok(());
     }
 
+    remember_retry_advice(sess, turn_context, &err);
+    Err(err)
+}
+
+fn remember_retry_advice(sess: &Session, turn: &TurnContext, err: &CodexErr) {
     sess.services
         .thread_extension_data
         .insert(ExhaustedResponseRetry {
-            turn_id: turn_context.sub_id.clone(),
-            retry_at: retry_after.map(RetryAfter::deadline),
+            turn_id: turn.sub_id.clone(),
+            retry_at: err.retry_after().map(RetryAfter::deadline),
         });
-    Err(err)
 }
 
 fn should_report_first_websocket_retry(err: &CodexErr, delay: Duration) -> bool {
