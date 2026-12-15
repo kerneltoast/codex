@@ -17,6 +17,7 @@ use crate::tools::handlers::ENVIRONMENT_ID_DESCRIPTION;
 use crate::tools::handlers::EnvironmentInfoHandler;
 use crate::tools::handlers::ExecCommandHandler;
 use crate::tools::handlers::ExecCommandHandlerOptions;
+use crate::tools::handlers::GetAccountUsageHandler;
 use crate::tools::handlers::GetContextRemainingHandler;
 use crate::tools::handlers::LEGACY_ENVIRONMENT_ID_DESCRIPTION;
 use crate::tools::handlers::ListAvailablePluginsToInstallHandler;
@@ -1612,6 +1613,10 @@ fn add_core_utility_tools(
     let features = turn_context.config.features.get();
     let environment_mode = tool_environment_mode(context.environments);
     let model_messages = ResolvedModelMessages::from_model(context.model_info);
+
+    if GetAccountUsageHandler::available(turn_context) {
+        registry.add(GetAccountUsageHandler);
+    }
 
     if turn_context.config.update_plan_enabled {
         registry.add(PlanHandler);

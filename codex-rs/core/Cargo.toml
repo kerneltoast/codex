@@ -28,6 +28,7 @@ codex-app-server-protocol = { workspace = true }
 codex-apply-patch = { workspace = true }
 codex-async-utils = { workspace = true }
 codex-attachment-store = { workspace = true }
+codex-backend-client = { workspace = true }
 codex-client = { workspace = true }
 codex-code-mode = { workspace = true }
 codex-connectors = { workspace = true }
@@ -154,7 +155,6 @@ openssl-sys = { workspace = true, features = ["vendored"] }
 
 [dev-dependencies]
 codex-thread-context-ids-test-support = { workspace = true }
-codex-backend-client = { workspace = true }
 codex-message-board = { workspace = true }
 codex-agent-message-board-host = { workspace = true }
 assert_cmd = { workspace = true }

@@ -181,3 +181,17 @@ the subtotal rather than risk counting a response twice.
 Older records didn't retain cache-write lifetimes, so these estimates assume
 Codex's 30-minute default. Prices that depend on a missing request timestamp
 remain unknown.
+
+## Account usage tool
+
+The account allowance tool makes usage information visible to the model.
+It requires the built-in OpenAI provider and a supported base URL in the
+provider configuration. This check doesn't verify the final destination
+after workspace routing. The tool reads the allowance from the configured
+ChatGPT backend. An API key doesn't provide account allowance data. This is
+an account-wide reading, not a measure of this thread's cost.
+
+Set `features.get_account_usage = false` to hide the tool from the model,
+including in Code Mode. This doesn't disable the local API cost estimate or
+remove results already in the conversation. Temporary title and recap
+requests never expose the tool.

@@ -123,6 +123,8 @@ pub enum Feature {
     ShellTool,
     /// Enable the built-in local image viewer.
     ViewImage,
+    /// Expose the signed-in account's remaining allowance through get_account_usage
+    GetAccountUsage,
     /// Allow registration of the built-in sleep tool.
     SleepTool,
     /// Enable Claude-style lifecycle hooks loaded from hooks.json files.
@@ -1328,6 +1330,12 @@ pub const FEATURES: &[FeatureSpec] = &[
     FeatureSpec {
         id: Feature::ViewImage,
         key: "view_image",
+        stage: Stage::Stable,
+        default_enabled: true,
+    },
+    FeatureSpec {
+        id: Feature::GetAccountUsage,
+        key: "get_account_usage",
         stage: Stage::Stable,
         default_enabled: true,
     },

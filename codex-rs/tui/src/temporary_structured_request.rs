@@ -81,6 +81,7 @@ pub(crate) async fn start_temporary_thread(
         ("features.current_time_reminder".to_string(), false.into()),
         ("features.deferred_executor".to_string(), false.into()),
         ("features.enable_fanout".to_string(), false.into()),
+        ("features.get_account_usage".to_string(), false.into()),
         ("features.goals".to_string(), false.into()),
         ("features.hooks".to_string(), false.into()),
         ("features.image_generation".to_string(), false.into()),
