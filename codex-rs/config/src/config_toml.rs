@@ -821,9 +821,9 @@ pub struct AgentsToml {
     pub max_concurrent_threads_per_session: Option<usize>,
     /// Maximum nesting depth for V1 agent threads. Ignored by V2.
     pub max_depth: Option<i32>,
-    /// Default model for spawned subagents when the spawn call does not select one.
+    /// Preferred model when selecting a model for a subagent. The spawn call must name a model.
     pub default_subagent_model: Option<String>,
-    /// Default reasoning effort for spawned subagents when the spawn call does not select one.
+    /// Preferred reasoning effort when selecting a level for a subagent
     pub default_subagent_reasoning_effort: Option<ReasoningEffort>,
     /// Removed agent-job setting retained as a no-op for compatibility.
     #[schemars(skip)]

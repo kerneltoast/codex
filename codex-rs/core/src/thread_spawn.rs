@@ -29,7 +29,8 @@ use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::SubAgentSource;
 use codex_tool_call_id::ToolCallId;
 
-/// Child creation options; omitted overrides retain native MAv2 inheritance and role rules.
+/// Options for creating a child from a live tool invocation. The caller must select
+/// an effort supported by the child's model and allowed by its role.
 pub struct ThreadCreateRequest {
     pub task_name: String,
     /// `None` starts fresh; `FullHistory` uses native fork preparation.

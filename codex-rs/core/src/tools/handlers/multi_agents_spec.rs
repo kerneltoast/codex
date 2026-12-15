@@ -1,6 +1,11 @@
 use crate::agent::child_config::MAX_SPAWN_AGENT_MODEL_OVERRIDES;
+use crate::agent::child_config::dispatch_efforts;
+use crate::agent::child_config::is_dispatchable_effort;
 use crate::agent::child_config::model_supports_multi_agent_backend;
+use codex_prompts::SUBAGENT_MODEL_ROUTING_GUIDANCE;
 use codex_protocol::openai_models::ModelPreset;
+use codex_protocol::openai_models::ReasoningEffort;
+use codex_protocol::openai_models::ReasoningEffortPreset;
 use codex_protocol::protocol::MultiAgentVersion;
 use codex_tools::JsonSchema;
 use codex_tools::ResponsesApiNamespace;
@@ -14,18 +19,25 @@ use std::collections::BTreeMap;
 pub const MULTI_AGENT_V1_NAMESPACE: &str = "multi_agent_v1";
 const MULTI_AGENT_V1_NAMESPACE_DESCRIPTION: &str = "Tools for spawning and managing sub-agents.";
 
-const SPAWN_AGENT_INHERITED_MODEL_GUIDANCE: &str = "Spawned agents inherit your current model by default. Omit `model` to use that preferred default; set `model` only when an explicit override is needed.";
-const SPAWN_AGENT_INHERITED_MODEL_GUIDANCE_V2: &str = "Spawned agents inherit your current model by default. Do not set the `model` field unless the user explicitly asks for a different model.";
+const SPAWN_AGENT_MODEL_SELECTION_GUIDANCE: &str =
+    "Choose each worker's model for its delegated task.";
+const SPAWN_AGENT_FIXED_MODEL_GUIDANCE: &str = "Model overrides are disabled. Specify the configured child or role model explicitly; choosing a different model is rejected.";
 const SPAWN_AGENT_MODEL_CATALOG_GUIDANCE: &str =
-    "Pick model overrides from the latest <model_catalog> listing.";
-const SPAWN_AGENT_TYPE_OVERRIDE_DESCRIPTION_V1: &str = "Agent type override for the new agent. Omit to inherit the parent agent type with a full-history fork; otherwise, `default` is used.";
-const SPAWN_AGENT_MODEL_OVERRIDE_DESCRIPTION: &str =
-    "Model override for the new agent. Omit unless an explicit override is needed.";
+    "Choose supported model IDs from the latest <model_catalog> listing.";
+const SPAWN_AGENT_TYPE_OVERRIDE_DESCRIPTION_V1: &str = "Agent type for the new agent. Omit this field for a full-history fork, which inherits the parent agent type and rejects overrides. Fresh agents use `default` when this field is omitted.";
+const SPAWN_AGENT_MODEL_DESCRIPTION: &str = "Required model ID for this worker. Choose it for the delegated task, including full-history forks. Model and role restrictions still apply.";
+const SPAWN_AGENT_EFFORT_GUIDANCE: &str = "Required: choose reasoning_effort explicitly for each authorized spawn, including full-history forks. Judge the delegated task, not the parent's effort. Use low when the actions, checks, and failure responses are prescribed; medium for independent judgments bounded by clear criteria; high for interdependent judgments across steps; xhigh for hard problems with substantial uncertainty; and max for the hardest work requiring sustained reasoning. Choose the closest supported level, respecting explicit user instructions and locked role settings. Never dispatch ultra.";
+const SPAWN_AGENT_EFFORT_REQUIREMENT: &str = "Every spawn_agent call must set `reasoning_effort`, including full-history forks. Calls that omit it are rejected, so pick a level for the delegated task before calling.";
+const SPAWN_AGENT_MODEL_REQUIREMENT: &str = "Every spawn_agent call must set a nonempty `model`, including full-history forks. Calls that omit it are rejected before a worker starts.";
+const SPAWN_AGENT_FRESH_CONTEXT_GUIDANCE: &str = "Start workers without parent conversation history. Give each worker the task, relevant user requirements and prior findings, file paths, write boundaries, and expected result. Request a full-history fork only when the worker needs exact prior turns that cannot be reliably supplied in its task instructions or referenced files; explain that dependency in the task instructions.";
 const MAX_REASONING_EFFORT_CHARS_IN_SPAWN_AGENT_DESCRIPTION: usize = 64;
 
 #[derive(Debug, Clone)]
 pub struct SpawnAgentToolOptions {
     pub available_models: Vec<ModelPreset>,
+    pub default_model: Option<String>,
+    pub default_efforts: Vec<ReasoningEffortPreset>,
+    pub preferred_effort: Option<ReasoningEffort>,
     pub agent_type_description: String,
     pub expose_agent_type: bool,
     pub hide_agent_type_model_reasoning: bool,
@@ -42,6 +54,9 @@ impl Default for SpawnAgentToolOptions {
     fn default() -> Self {
         Self {
             available_models: Vec::new(),
+            default_model: None,
+            default_efforts: Vec::new(),
+            preferred_effort: None,
             agent_type_description: String::new(),
             expose_agent_type: true,
             hide_agent_type_model_reasoning: false,
@@ -74,16 +89,17 @@ impl Default for WaitAgentTimeoutOptions {
 }
 
 pub fn create_spawn_agent_tool_v1(options: SpawnAgentToolOptions) -> ToolSpec {
-    let available_models_description = (!options.model_catalog_in_context
-        && !options.hide_agent_type_model_reasoning)
-        .then(|| {
-            spawn_agent_models_description(&options.available_models, options.multi_agent_version)
-        });
-    let inherited_model_guidance =
-        (!options.hide_agent_type_model_reasoning).then_some(SPAWN_AGENT_INHERITED_MODEL_GUIDANCE);
+    let available_models_description = (!options.model_catalog_in_context).then(|| {
+        spawn_agent_models_description(&options.available_models, options.multi_agent_version)
+    });
+    let inherited_model_guidance = Some(SPAWN_AGENT_MODEL_SELECTION_GUIDANCE);
     let return_value_description =
         "Returns the spawned agent id plus the user-facing nickname when available.";
     let mut properties = spawn_agent_common_properties_v1(&options.agent_type_description);
+    properties.insert(
+        "reasoning_effort".to_string(),
+        spawn_effort_schema(&options),
+    );
     if !options.expose_agent_type {
         properties.remove("agent_type");
     }
@@ -98,19 +114,26 @@ pub fn create_spawn_agent_tool_v1(options: SpawnAgentToolOptions) -> ToolSpec {
         description: MULTI_AGENT_V1_NAMESPACE_DESCRIPTION.to_string(),
         tools: vec![ResponsesApiNamespaceTool::Function(ResponsesApiTool {
             name: "spawn_agent".to_string(),
-            description: spawn_agent_tool_description(
-                available_models_description.as_deref(),
-                options.model_catalog_in_context,
-                (!options.hide_agent_type_model_reasoning
-                    && !options.hide_model_catalog_in_context)
-                    .then_some(SPAWN_AGENT_MODEL_CATALOG_GUIDANCE),
-                inherited_model_guidance,
-                return_value_description,
-                options.usage_hint_text,
+            description: format!(
+                "{}\n{SPAWN_AGENT_MODEL_REQUIREMENT}\n{SPAWN_AGENT_EFFORT_REQUIREMENT}\n{SUBAGENT_MODEL_ROUTING_GUIDANCE}\n{SPAWN_AGENT_FRESH_CONTEXT_GUIDANCE}",
+                spawn_agent_tool_description(
+                    available_models_description.as_deref(),
+                    options.model_catalog_in_context,
+                    (!options.hide_agent_type_model_reasoning
+                        && !options.hide_model_catalog_in_context)
+                        .then_some(SPAWN_AGENT_MODEL_CATALOG_GUIDANCE),
+                    inherited_model_guidance,
+                    return_value_description,
+                    options.usage_hint_text,
+                )
             ),
             strict: false,
             defer_loading: None,
-            parameters: JsonSchema::object(properties, /*required*/ None, Some(false.into())),
+            parameters: JsonSchema::object(
+                properties,
+                Some(vec!["model".to_string(), "reasoning_effort".to_string()]),
+                Some(false.into()),
+            ),
             output_schema: Some(spawn_agent_output_schema_v1().into()),
         })],
     })
@@ -125,13 +148,15 @@ pub fn create_spawn_agent_tool_v2(
         .then(|| {
             spawn_agent_models_description(&options.available_models, options.multi_agent_version)
         });
-    let inherited_model_guidance = if options.model_catalog_in_context {
-        options
-            .expose_spawn_agent_model_overrides
-            .then_some(SPAWN_AGENT_INHERITED_MODEL_GUIDANCE_V2)
+    let model_guidance = if options.expose_spawn_agent_model_overrides {
+        SPAWN_AGENT_MODEL_SELECTION_GUIDANCE.to_string()
     } else {
-        (options.expose_spawn_agent_model_overrides && !options.hide_agent_type_model_reasoning)
-            .then_some(SPAWN_AGENT_INHERITED_MODEL_GUIDANCE)
+        match &options.default_model {
+            Some(model) => format!(
+                "{SPAWN_AGENT_FIXED_MODEL_GUIDANCE} The default child model is `{model}`; a selected role may require its own model."
+            ),
+            None => SPAWN_AGENT_FIXED_MODEL_GUIDANCE.to_string(),
+        }
     };
     let mut properties = spawn_agent_common_properties_v2(&options.agent_type_description);
     if options.expose_environment_ids {
@@ -143,13 +168,16 @@ pub fn create_spawn_agent_tool_v2(
             ),
         );
     }
+    properties.insert(
+        "reasoning_effort".to_string(),
+        spawn_effort_schema(&options),
+    );
     if !options.expose_agent_type {
         properties.remove("agent_type");
     }
-    if !options.expose_spawn_agent_model_overrides {
-        properties.remove("model");
-        properties.remove("reasoning_effort");
-    } else if options.expose_service_tier {
+    // Keep optional tier overrides behind the upstream model-override exposure gate.
+    // Explicit model and effort confirmation remains available in every configuration.
+    if options.expose_spawn_agent_model_overrides && options.expose_service_tier {
         properties.insert("service_tier".to_string(), spawn_service_tier_schema());
     }
     properties.insert(
@@ -160,17 +188,33 @@ pub fn create_spawn_agent_tool_v2(
         )),
     );
 
+    let mut description = spawn_agent_tool_description_v2(
+        available_models_description.as_deref(),
+        options.model_catalog_in_context,
+        (options.expose_spawn_agent_model_overrides && !options.hide_model_catalog_in_context)
+            .then_some(SPAWN_AGENT_MODEL_CATALOG_GUIDANCE),
+        Some(&model_guidance),
+        options.usage_hint_text,
+        description_override,
+    );
+    // For models that reserve collaboration.spawn_agent, the Responses API
+    // rejects any request whose schema for it lists a different set of required
+    // fields, so model and reasoning_effort stay optional in the wire schema.
+    // State both requirements here and enforce them during common child preparation.
+    description.push('\n');
+    description.push_str(SPAWN_AGENT_EFFORT_REQUIREMENT);
+    description.push('\n');
+    description.push_str(SPAWN_AGENT_MODEL_REQUIREMENT);
+    if options.expose_spawn_agent_model_overrides {
+        description.push('\n');
+        description.push_str(SUBAGENT_MODEL_ROUTING_GUIDANCE);
+    }
+    description.push('\n');
+    description.push_str(SPAWN_AGENT_FRESH_CONTEXT_GUIDANCE);
+
     ToolSpec::Function(ResponsesApiTool {
         name: "spawn_agent".to_string(),
-        description: spawn_agent_tool_description_v2(
-            available_models_description.as_deref(),
-            options.model_catalog_in_context,
-            (options.expose_spawn_agent_model_overrides && !options.hide_model_catalog_in_context)
-                .then_some(SPAWN_AGENT_MODEL_CATALOG_GUIDANCE),
-            inherited_model_guidance,
-            options.usage_hint_text,
-            description_override,
-        ),
+        description,
         strict: false,
         defer_loading: None,
         parameters: JsonSchema::object(
@@ -678,14 +722,7 @@ fn spawn_agent_common_properties_v1(agent_type_description: &str) -> BTreeMap<St
         (
             "model".to_string(),
             JsonSchema::string(Some(
-                SPAWN_AGENT_MODEL_OVERRIDE_DESCRIPTION.to_string(),
-            )),
-        ),
-        (
-            "reasoning_effort".to_string(),
-            JsonSchema::string(Some(
-                "Reasoning effort override for the new agent. Omit to inherit the parent effort."
-                    .to_string(),
+                SPAWN_AGENT_MODEL_DESCRIPTION.to_string(),
             )),
         ),
     ])
@@ -709,29 +746,43 @@ fn spawn_agent_common_properties_v2(agent_type_description: &str) -> BTreeMap<St
         (
             "fork_turns".to_string(),
             JsonSchema::string(Some(
-                "Parent history to inherit. Defaults to `all`; use `none` to start without parent history. Only `all` and `none` are supported.".to_string(),
+                "Parent conversation history to inherit. Omit or use `none` to start fresh. Use `all` only when exact prior turns are necessary and explain that dependency in the message. Partial history counts are not supported.".to_string(),
             )),
         ),
         (
             "model".to_string(),
             JsonSchema::string(Some(
-                SPAWN_AGENT_MODEL_OVERRIDE_DESCRIPTION.to_string(),
-            )),
-        ),
-        (
-            "reasoning_effort".to_string(),
-            JsonSchema::string(Some(
-                "Reasoning effort override for the new agent. Omit to inherit the parent effort."
-                    .to_string(),
+                SPAWN_AGENT_MODEL_DESCRIPTION.to_string(),
             )),
         ),
     ])
 }
 
+fn spawn_effort_schema(options: &SpawnAgentToolOptions) -> JsonSchema {
+    let mut guidance = SPAWN_AGENT_EFFORT_GUIDANCE.to_string();
+    let efforts = dispatch_efforts(&options.default_efforts)
+        .map(ReasoningEffort::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    if !efforts.is_empty() {
+        guidance.push_str(&format!(
+            " The configured default child model supports: {efforts}."
+        ));
+    }
+    if let Some(preferred) = options
+        .preferred_effort
+        .as_ref()
+        .filter(|effort| is_dispatchable_effort(effort))
+    {
+        guidance.push_str(&format!(
+            " The configured subagent preference is `{preferred}`; use it when appropriate."
+        ));
+    }
+    JsonSchema::string(Some(guidance))
+}
+
 fn hide_spawn_agent_metadata_options(properties: &mut BTreeMap<String, JsonSchema>) {
     properties.remove("agent_type");
-    properties.remove("model");
-    properties.remove("reasoning_effort");
 }
 
 fn spawn_agent_tool_description(
@@ -777,7 +828,7 @@ fn spawn_agent_tool_description(
     format!(
         r#"
         {tool_description}
-This spawn_agent tool provides you access to sub-agents that inherit your current model by default. Do not set the `model` field unless the user explicitly asks for a different model. You should follow the rules and guidelines below to use this tool.
+Choose an explicit model and effort for every authorized spawn. Follow the delegation rules below.
 
 Do not spawn sub-agents unless the user or applicable AGENTS.md/skill instructions explicitly ask for sub-agents, delegation, or parallel agent work.
 Requests for depth, thoroughness, research, investigation, or detailed codebase analysis do not count as permission to spawn.{agent_role_usage_hint}
@@ -795,7 +846,7 @@ Requests for depth, thoroughness, research, investigation, or detailed codebase 
 - Avoid issuing multiple delegate calls on the same unresolved thread unless the new delegated task is genuinely different and necessary.
 - Narrow the delegated ask to the concrete output you need next.
 - For coding tasks, prefer delegating concrete code-change worker subtasks over read-only explorer analysis when the subagent can make a bounded patch in a clear write scope.
-- When delegating coding work, instruct the submodel to edit files directly in its forked workspace and list the file paths it changed in the final answer.
+- When delegating coding work, instruct the submodel to edit its assigned files directly and list the file paths it changed in the final answer.
 - For code-edit subtasks, decompose work so each delegated task has a disjoint write set.
 
 ### After you delegate
@@ -834,6 +885,25 @@ fn spawn_agent_tool_description_v2(
         )
     };
     let tool_description = if let Some(description) = description {
+        // A refreshed catalog may still contain the old local dispatch policy.
+        // Retain unrelated catalog prose and separately configured usage hints.
+        let description = description
+            .replace(
+                "Spawned agents inherit your current model by default. Do not set the `model` field unless the user explicitly asks for a different model.",
+                SPAWN_AGENT_MODEL_SELECTION_GUIDANCE,
+            )
+            .replace(
+                "Spawned agents inherit your current model by default. Omit `model` to use that preferred default; set `model` only when an explicit override is needed.",
+                SPAWN_AGENT_MODEL_SELECTION_GUIDANCE,
+            )
+            .replace(
+                "Full-history forks (`fork_turns` omitted or `\"all\"`) inherit the parent model.",
+                "Omitting `fork_turns` starts a fresh worker. Full-history forks require `fork_turns=\"all\"` and an explicit model.",
+            )
+            .replace(
+                "Only set `model` when explicitly requested by the user, applicable `AGENTS.md` instructions, or skill instructions; when doing so, set `fork_turns` to `\"none\"`.",
+                SPAWN_AGENT_MODEL_REQUIREMENT,
+            );
         format!(
             r#"
 {catalog_prefix}        {description}
@@ -849,7 +919,7 @@ The spawned agent will have the same tools as you and the ability to spawn its o
 It will be able to send you and other running agents messages, and its final answer will be provided to you when it finishes.
 The new agent's canonical task name will be provided to it along with the message.
 
-Note that passing `fork_turns="none"` will not pass any surrounding context to the spawned subagent, which may cause the agent to lack the context it needs to complete its task, whereas `fork_turns="all"` will provide the subagent with all surrounding context."#
+Omitting `fork_turns` or setting it to `none` starts without prior conversation turns. Setting it to `all` copies the parent conversation history."#
         )
     };
 
@@ -881,11 +951,9 @@ pub(crate) fn spawn_agent_models_description(
         .into_iter()
         .map(|model| {
             let default_reasoning_effort = &model.default_reasoning_effort;
-            let efforts = model
-                .supported_reasoning_efforts
-                .iter()
-                .map(|preset| {
-                    let effort = preset.effort.as_str();
+            let efforts = dispatch_efforts(&model.supported_reasoning_efforts)
+                .map(|level| {
+                    let effort = level.as_str();
                     let effort = match effort
                         .char_indices()
                         .nth(MAX_REASONING_EFFORT_CHARS_IN_SPAWN_AGENT_DESCRIPTION)
@@ -893,7 +961,7 @@ pub(crate) fn spawn_agent_models_description(
                         Some((index, _)) => &effort[..index],
                         None => effort,
                     };
-                    if &preset.effort == default_reasoning_effort {
+                    if level == default_reasoning_effort {
                         format!("{effort} (default)")
                     } else {
                         effort.to_string()
@@ -925,9 +993,7 @@ pub(crate) fn spawn_agent_models_description(
         })
         .collect::<Vec<_>>()
         .join("\n");
-    format!(
-        "Available model overrides (optional; inherited parent model is preferred):\n{model_descriptions}"
-    )
+    format!("Available models (select one explicitly for this task):\n{model_descriptions}")
 }
 
 fn wait_agent_tool_parameters_v1(options: WaitAgentTimeoutOptions) -> JsonSchema {

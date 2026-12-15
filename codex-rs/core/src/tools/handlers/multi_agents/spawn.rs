@@ -117,7 +117,7 @@ async fn handle_spawn_agent(
                 receiver_agents: Vec::new(),
                 prompt: Some(prompt.clone()),
                 model: Some(args.model.clone().unwrap_or_default()),
-                reasoning_effort: Some(args.reasoning_effort.clone().unwrap_or_default()),
+                reasoning_effort: args.reasoning_effort.clone(),
                 agents_states: Default::default(),
             }),
         )

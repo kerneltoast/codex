@@ -5,6 +5,8 @@ use crate::session::session::Session;
 use crate::tools::context::ToolInvocation;
 use crate::tools::registry::CoreToolRuntime;
 use codex_tools::JsonSchema;
+use codex_tools::JsonSchemaPrimitiveType;
+use codex_tools::JsonSchemaType;
 use codex_tools::ResponsesApiNamespace;
 use codex_tools::ResponsesApiNamespaceTool;
 use codex_tools::ToolExecutor;
@@ -13,6 +15,7 @@ use codex_tools::ToolName;
 use codex_tools::ToolSearchInfo;
 use codex_tools::ToolSpec;
 use futures::future::BoxFuture;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// Shared namespace description for native tools and host extensions.
@@ -28,18 +31,21 @@ pub(super) fn multi_agent_v2_handler(
     let parameters_override = parameters_override.map(|parameters| -> Result<JsonSchema, &str> {
         let mut parameters = codex_tools::parse_catalog_tool_parameters(parameters)?;
         if let ToolSpec::Function(tool) = handler.spec()
-            && let Some(mut properties) = tool.parameters.properties
+            && let Some(properties) = tool.parameters.properties
         {
-            if tool.name == "spawn_agent"
-                && let Some(catalog) = parameters.properties.as_mut()
-            {
+            if tool.name == "spawn_agent" {
+                let catalog = parameters
+                    .properties
+                    .as_mut()
+                    .ok_or("spawn_agent needs object parameters")?;
+                complete_dispatch_parameters(catalog, &properties)?;
                 // Catalog overrides cannot enable the selector or require it.
-                if let Some(schema) = properties.remove("environment_ids") {
+                if let Some(schema) = properties.get("environment_ids").cloned() {
                     catalog.insert("environment_ids".to_string(), schema);
                 } else {
                     catalog.remove("environment_ids");
                 }
-                if let Some(tier) = properties.remove("service_tier")
+                if let Some(tier) = properties.get("service_tier").cloned()
                     && catalog.contains_key("model")
                 {
                     catalog.entry("service_tier".to_string()).or_insert(tier);
@@ -52,6 +58,12 @@ pub(super) fn multi_agent_v2_handler(
                         name != "environment_ids"
                             && (name != "service_tier" || catalog.contains_key(name))
                     });
+                    if required.iter().any(|name| {
+                        (!properties.contains_key(name) && name != "agent_type")
+                            || !catalog.contains_key(name)
+                    }) {
+                        return Err("spawn_agent schema requires an unsupported parameter");
+                    }
                     parameters.required = Some(required.into_boxed_slice());
                 }
             }
@@ -82,6 +94,41 @@ pub(super) fn multi_agent_v2_handler(
         description_override: description_override.map(str::to_owned),
         parameters_override,
     })
+}
+
+fn complete_dispatch_parameters(
+    catalog_properties: &mut BTreeMap<String, JsonSchema>,
+    bundled_properties: &BTreeMap<String, JsonSchema>,
+) -> Result<(), &'static str> {
+    // Reserved tools must keep the provider's required set. Complete the optional
+    // wire inputs and replace stale routing guidance while retaining their schema.
+    for name in ["model", "reasoning_effort", "fork_turns"] {
+        let bundled = &bundled_properties[name];
+        if let Some(property) = catalog_properties.get_mut(name) {
+            property.description.clone_from(&bundled.description);
+        } else {
+            catalog_properties.insert(name.to_string(), bundled.clone());
+        }
+    }
+
+    for name in [
+        "task_name",
+        "message",
+        "model",
+        "reasoning_effort",
+        "fork_turns",
+    ] {
+        let property = catalog_properties
+            .get(name)
+            .ok_or("spawn_agent schema omits a dispatch parameter")?;
+        match &property.schema_type {
+            None | Some(JsonSchemaType::Single(JsonSchemaPrimitiveType::String)) => {}
+            Some(JsonSchemaType::Multiple(types))
+                if types.contains(&JsonSchemaPrimitiveType::String) => {}
+            _ => return Err("spawn_agent dispatch parameters must accept strings"),
+        }
+    }
+    Ok(())
 }
 
 struct MultiAgentV2ToolOverrides {

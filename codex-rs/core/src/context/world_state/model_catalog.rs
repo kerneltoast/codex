@@ -7,6 +7,7 @@ use super::WorldStateHash;
 use super::WorldStateSection;
 use super::WorldStateUpdate;
 use crate::agent::child_config::MAX_SPAWN_AGENT_MODEL_OVERRIDES;
+use crate::agent::child_config::dispatch_efforts;
 use crate::agent::child_config::model_supports_multi_agent_backend;
 use crate::context::ContextualUserFragment;
 use crate::context::environment_context::push_xml_escaped_text;
@@ -52,14 +53,15 @@ impl ModelCatalogState {
             if model.description.chars().count() > MAX_DESCRIPTION_CHARS {
                 line.push('…');
             }
-            if !model.supported_reasoning_efforts.is_empty() {
+            let mut efforts = dispatch_efforts(&model.supported_reasoning_efforts).peekable();
+            if efforts.peek().is_some() {
                 line.push_str(" Reasoning efforts: ");
-                for (index, preset) in model.supported_reasoning_efforts.iter().enumerate() {
+                for (index, effort) in efforts.enumerate() {
                     if index > 0 {
                         line.push_str(", ");
                     }
-                    line.push_str(preset.effort.as_str());
-                    if preset.effort == model.default_reasoning_effort {
+                    line.push_str(effort.as_str());
+                    if effort == &model.default_reasoning_effort {
                         line.push_str(" (default)");
                     }
                 }

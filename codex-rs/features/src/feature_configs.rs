@@ -448,8 +448,8 @@ pub struct MultiAgentV2ConfigToml {
     /// Defaults to false.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expose_spawn_agent_environment_ids: Option<bool>,
-    /// Exposes `model` and `reasoning_effort` on the multi-agent v2 spawn tool and adds
-    /// corresponding guidance to root and subagent usage hints.
+    /// Allows model overrides in multi-agent v2. When disabled, name the configured child model
+    /// or the selected role's required model. Every spawn call names a model and reasoning effort.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expose_spawn_agent_model_overrides: Option<bool>,
     /// Allow V1 and V2 `spawn_agent` to select a `service_tier` for one child. Defaults to false.

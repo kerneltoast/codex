@@ -1002,6 +1002,13 @@ impl Session {
                 config.model_reasoning_effort = Some(alternative.effort.clone());
             }
         }
+        crate::agent::child_config::check_subagent_dispatch(
+            &session_source,
+            thread_source.as_ref(),
+            config.model_reasoning_effort.as_ref(),
+            &model_info,
+        )
+        .map_err(CodexErr::InvalidRequest)?;
         let requested_approvals_reviewer = config
             .requested_approvals_reviewer
             .unwrap_or(config.approvals_reviewer);
@@ -4938,6 +4945,13 @@ impl Session {
                 .await?;
             let state = self.state.lock().or_cancel(cancellation_token).await?;
             let settings = turn_context.next_step_settings.load_full();
+            crate::agent::child_config::check_subagent_dispatch(
+                &turn_context.session_source,
+                state.session_configuration.thread_source.as_ref(),
+                settings.reasoning_effort(),
+                &settings.model_info,
+            )
+            .map_err(CodexErr::InvalidRequest)?;
             let active_collaboration_mode =
                 settings.active_collaboration_mode(state.history.reference_context_item_ref());
             (

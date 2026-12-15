@@ -11,7 +11,6 @@ use crate::tools::handlers::multi_agents_v2::message_tool::message_content;
 use crate::turn_timing::now_unix_timestamp_ms;
 use codex_protocol::ThreadId;
 use codex_tools::ToolSpec;
-use std::num::NonZeroUsize;
 
 #[derive(Default)]
 pub(crate) struct Handler {
@@ -236,23 +235,18 @@ impl SpawnAgentArgs {
             ));
         }
 
-        let fork_turns = self
-            .fork_turns
-            .as_deref()
-            .map(str::trim)
-            .filter(|fork_turns| !fork_turns.is_empty())
-            .unwrap_or("all");
+        let fork_turns = self.fork_turns.as_deref().map(str::trim).unwrap_or("none");
 
         if fork_turns.eq_ignore_ascii_case("none") {
             return Ok(None);
         }
-        // Accept legacy turn counts without limiting the inherited history.
-        if fork_turns.eq_ignore_ascii_case("all") || fork_turns.parse::<NonZeroUsize>().is_ok() {
+        if fork_turns.eq_ignore_ascii_case("all") {
             return Ok(Some(SpawnAgentForkMode::FullHistory));
         }
 
         Err(FunctionCallError::RespondToModel(
-            "fork_turns must be `none` or `all`".to_string(),
+            "fork_turns must be `none` or `all`; partial history is not supported. Omit it to start fresh."
+                .to_string(),
         ))
     }
 }

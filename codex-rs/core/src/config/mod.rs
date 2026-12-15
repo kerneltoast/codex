@@ -1050,10 +1050,10 @@ pub struct Config {
     /// User-configured maximum number of spawned agent threads per session.
     pub agent_max_threads: Option<usize>,
 
-    /// Default model for spawned subagents when the spawn call does not select one.
+    /// Preferred model when selecting a model for a subagent. The spawn call must name a model.
     pub agent_default_subagent_model: Option<String>,
 
-    /// Default reasoning effort for spawned subagents when the spawn call does not select one.
+    /// Preferred reasoning effort when selecting a level for a subagent
     pub agent_default_subagent_reasoning_effort: Option<ReasoningEffort>,
 
     /// Whether to record a model-visible message when an agent turn is interrupted.

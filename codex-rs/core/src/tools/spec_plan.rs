@@ -1840,6 +1840,15 @@ fn add_collaboration_tools(context: &CoreToolPlanContext<'_>, registry: &mut Too
             .config
             .features
             .enabled(Feature::HideModelCatalogInContext);
+        let default_efforts = match turn_context.config.agent_default_subagent_model.as_deref() {
+            Some(model) if model != context.model_info.slug => turn_context
+                .available_models
+                .iter()
+                .find(|preset| preset.model == model)
+                .map(|preset| preset.supported_reasoning_efforts.as_slice())
+                .unwrap_or_default(),
+            _ => context.model_info.supported_reasoning_levels.as_slice(),
+        };
         if multi_agent_v2_enabled(turn_context) {
             let model_messages = ResolvedModelMessages::from_model(context.model_info);
             let v3 = turn_context.multi_agent_version == MultiAgentVersion::V3;
@@ -1920,6 +1929,18 @@ fn add_collaboration_tools(context: &CoreToolPlanContext<'_>, registry: &mut Too
                                 .config
                                 .multi_agent_v2
                                 .expose_spawn_agent_environment_ids,
+                            default_model: Some(
+                                turn_context
+                                    .config
+                                    .agent_default_subagent_model
+                                    .clone()
+                                    .unwrap_or_else(|| context.model_info.slug.clone()),
+                            ),
+                            default_efforts: default_efforts.to_vec(),
+                            preferred_effort: turn_context
+                                .config
+                                .agent_default_subagent_reasoning_effort
+                                .clone(),
                             multi_agent_version: turn_context.multi_agent_version,
                             hide_model_catalog_in_context,
                             model_catalog_in_context: turn_context
@@ -2031,6 +2052,18 @@ fn add_collaboration_tools(context: &CoreToolPlanContext<'_>, registry: &mut Too
             registry.add_with_exposure(
                 SpawnAgentHandler::new(SpawnAgentToolOptions {
                     available_models: turn_context.available_models.clone(),
+                    default_model: Some(
+                        turn_context
+                            .config
+                            .agent_default_subagent_model
+                            .clone()
+                            .unwrap_or_else(|| context.model_info.slug.clone()),
+                    ),
+                    default_efforts: default_efforts.to_vec(),
+                    preferred_effort: turn_context
+                        .config
+                        .agent_default_subagent_reasoning_effort
+                        .clone(),
                     multi_agent_version: turn_context.multi_agent_version,
                     hide_model_catalog_in_context,
                     model_catalog_in_context: turn_context

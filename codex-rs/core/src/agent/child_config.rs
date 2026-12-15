@@ -1,7 +1,7 @@
 //! Prepares child configuration from captured step settings and requested overrides.
 //!
-//! Spawn and reload share live runtime policy; role and model precedence, full-history
-//! inheritance, and validation messages remain the same for each multi-agent version.
+//! Model-initiated spawns must name a model and effort. Fresh and full-history
+//! spawns share model eligibility checks, role restrictions, and live runtime policy.
 
 use crate::agent::host::AgentRuntimeServices;
 use crate::agent::role::DEFAULT_ROLE_NAME;
@@ -11,16 +11,18 @@ use crate::session::session::Session;
 use crate::session::step_context::StepContext;
 use crate::session::turn_context::TurnContext;
 use codex_features::Feature;
-use codex_models_manager::manager::RefreshStrategy;
 use codex_protocol::config_types::SERVICE_TIER_DEFAULT_REQUEST_VALUE;
 use codex_protocol::models::BaseInstructions;
-use codex_protocol::openai_models::ModelInfo;
-use codex_protocol::openai_models::ModelOrigin;
 use codex_protocol::openai_models::ModelPreset;
 use codex_protocol::openai_models::ReasoningEffort;
-use codex_protocol::openai_models::ensure_reasoning_effort_supported;
 use codex_protocol::openai_models::find_model;
 use codex_protocol::protocol::MultiAgentVersion;
+
+mod dispatch;
+
+pub(crate) use dispatch::check_subagent_dispatch;
+pub(crate) use dispatch::dispatch_efforts;
+pub(crate) use dispatch::is_dispatchable_effort;
 
 pub(crate) const MAX_SPAWN_AGENT_MODEL_OVERRIDES: usize = 16;
 
@@ -61,20 +63,21 @@ pub(crate) async fn prepare_agent_spawn_config(
     step_context: &StepContext,
     options: SpawnConfigOptions<'_>,
 ) -> Result<PreparedSpawnConfig, String> {
+    let requested_model = options
+        .model
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+        .ok_or("spawn_agent requires model. Choose a model for this task and retry.")?;
     let turn = step_context.turn.as_ref();
     let mut config =
         build_agent_spawn_config(&session.get_base_instructions().await, step_context)?;
     if options.version == SpawnConfigVersion::V1 && options.full_history_fork {
         reject_full_fork_agent_type_override(options.role_name)?;
     }
-    apply_requested_spawn_agent_model_overrides(
-        session,
-        step_context,
-        &mut config,
-        options.model,
-        options.reasoning_effort,
-    )
-    .await?;
+    if let Some(model) = &turn.config.agent_default_subagent_model {
+        config.model = Some(model.clone());
+    }
+    config.model_reasoning_effort = None;
     let shares_service_tier = match &session.agent_runtime {
         AgentRuntimeServices::Controller => true,
         AgentRuntimeServices::Host(services) => services.service_tier.is_some(),
@@ -88,10 +91,10 @@ pub(crate) async fn prepare_agent_spawn_config(
         // Inherit the parent's thread preference before applying child role overrides.
         config.service_tier = session.thread_settings_snapshot().await.service_tier;
     }
-    if !options.full_history_fork
+    let role_locks_model = if !options.full_history_fork
         || (options.version == SpawnConfigVersion::V2 && options.role_name.is_some())
     {
-        apply_spawn_agent_role(session, &mut config, options.role_name).await?;
+        let role_locks_model = apply_role_to_config(&mut config, options.role_name).await?;
         if options.version == SpawnConfigVersion::V2
             && options.full_history_fork
             && config.developer_instructions.is_none()
@@ -100,7 +103,20 @@ pub(crate) async fn prepare_agent_spawn_config(
                 .developer_instructions
                 .clone_from(&turn.developer_instructions);
         }
-    }
+        role_locks_model
+    } else {
+        false
+    };
+    dispatch::apply_selection(
+        session,
+        step_context,
+        &mut config,
+        options.version,
+        role_locks_model,
+        requested_model,
+        options.reasoning_effort,
+    )
+    .await?;
     let requested_tier = options
         .service_tier
         .filter(|_| turn.config.multi_agent_v2.expose_spawn_agent_service_tier);
@@ -243,65 +259,6 @@ fn apply_spawn_agent_runtime_overrides(
     Ok(())
 }
 
-async fn apply_requested_spawn_agent_model_overrides(
-    session: &Session,
-    step_context: &StepContext,
-    config: &mut Config,
-    requested_model: Option<&str>,
-    requested_reasoning_effort: Option<ReasoningEffort>,
-) -> Result<(), String> {
-    let turn = step_context.turn.as_ref();
-    let requested_model = requested_model.or(turn.config.agent_default_subagent_model.as_deref());
-    let requested_reasoning_effort = requested_reasoning_effort
-        .or_else(|| turn.config.agent_default_subagent_reasoning_effort.clone());
-    if requested_model.is_none() && requested_reasoning_effort.is_none() {
-        return Ok(());
-    }
-
-    if let Some(requested_model) = requested_model {
-        let available_models = session
-            .services
-            .models_manager
-            .list_models(RefreshStrategy::Offline, config.http_client_factory())
-            .await;
-        let selected_model_name = find_spawn_agent_model_name(
-            &available_models,
-            requested_model,
-            turn.multi_agent_version,
-        )?;
-        let selected_model_info = session
-            .services
-            .models_manager
-            .get_model_info(&selected_model_name, &config.to_models_manager_config())
-            .await;
-
-        config.model = Some(selected_model_name.clone());
-        if let Some(reasoning_effort) = requested_reasoning_effort {
-            ensure_spawn_agent_effort_supported(
-                &selected_model_name,
-                &selected_model_info,
-                &reasoning_effort,
-            )?;
-            config.model_reasoning_effort = Some(reasoning_effort);
-        } else {
-            config.model_reasoning_effort = selected_model_info.default_reasoning_level.clone();
-        }
-
-        return Ok(());
-    }
-
-    if let Some(reasoning_effort) = requested_reasoning_effort {
-        ensure_spawn_agent_effort_supported(
-            &step_context.settings.model_info.slug,
-            &step_context.settings.model_info,
-            &reasoning_effort,
-        )?;
-        config.model_reasoning_effort = Some(reasoning_effort);
-    }
-
-    Ok(())
-}
-
 pub(crate) async fn apply_spawn_agent_service_tier(
     session: &Session,
     config: &mut Config,
@@ -347,52 +304,6 @@ pub(crate) async fn apply_spawn_agent_service_tier(
     Ok(())
 }
 
-async fn apply_spawn_agent_role(
-    session: &Session,
-    config: &mut Config,
-    role_name: Option<&str>,
-) -> Result<(), String> {
-    let previous_model = config.model.clone();
-    let previous_reasoning_effort = config.model_reasoning_effort.clone();
-    apply_role_to_config(config, role_name).await?;
-    if config.model == previous_model && config.model_reasoning_effort == previous_reasoning_effort
-    {
-        return Ok(());
-    }
-
-    let Some(reasoning_effort) = config.model_reasoning_effort.clone() else {
-        return Ok(());
-    };
-    let model = config.model.clone().ok_or_else(|| {
-        "spawn_agent could not resolve the child model for reasoning effort validation".to_string()
-    })?;
-    let model_info = session
-        .services
-        .models_manager
-        .get_model_info(&model, &config.to_models_manager_config())
-        .await;
-    if model_info.origin == ModelOrigin::Synthetic {
-        return Ok(());
-    }
-
-    ensure_spawn_agent_effort_supported(&model, &model_info, &reasoning_effort)
-}
-
-fn ensure_spawn_agent_effort_supported(
-    model: &str,
-    model_info: &ModelInfo,
-    requested: &ReasoningEffort,
-) -> Result<(), String> {
-    ensure_reasoning_effort_supported(
-        model,
-        model_info
-            .supported_reasoning_levels
-            .iter()
-            .map(|preset| &preset.effort),
-        requested,
-    )
-}
-
 fn find_spawn_agent_model_name(
     available_models: &[ModelPreset],
     requested_model: &str,
@@ -405,8 +316,14 @@ fn find_spawn_agent_model_name(
         .map(|model| model.model.clone())
         .map_err(|available| {
             let available = available.join(", ");
-            format!(
-                "Unknown model `{requested_model}` for spawn_agent. Available models: {available}"
-            )
+            if available.is_empty() {
+                format!(
+                    "Unknown model `{requested_model}` for spawn_agent. No compatible models are listed; name a configured model or do the task locally."
+                )
+            } else {
+                format!(
+                    "Unknown model `{requested_model}` for spawn_agent. Choose an available model: {available}"
+                )
+            }
         })
 }
