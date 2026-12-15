@@ -11,6 +11,9 @@ use sha2::Digest;
 use sha2::Sha256;
 
 static BUILD_INFO: OnceLock<BuildInfo> = OnceLock::new();
+static HARNESS_SOURCE_ID: OnceLock<Option<&'static str>> = OnceLock::new();
+static CLI_VERSION: OnceLock<String> = OnceLock::new();
+static CLI_LONG_VERSION: OnceLock<String> = OnceLock::new();
 
 /// Initialize build information from the commit stamped into the calling executable.
 ///
@@ -20,8 +23,54 @@ static BUILD_INFO: OnceLock<BuildInfo> = OnceLock::new();
 #[macro_export]
 macro_rules! initialize {
     () => {
+        $crate::initialize_harness_source_id(option_env!("CODEX_HARNESS_SOURCE_ID"));
         $crate::BuildInfo::initialize(option_env!("STABLE_GIT_COMMIT").unwrap_or("dev"));
     };
+}
+
+/// The local builder hashes its source inputs independently of the release label
+#[doc(hidden)]
+pub fn initialize_harness_source_id(source_id: Option<&'static str>) {
+    let _ =
+        HARNESS_SOURCE_ID.set(source_id.filter(|value| {
+            value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+        }));
+}
+
+pub fn harness_source_id() -> Option<&'static str> {
+    HARNESS_SOURCE_ID.get().copied().flatten()
+}
+
+/// Keep the version parseable while identifying the executable's compiled source
+pub fn cli_version() -> &'static str {
+    CLI_VERSION.get_or_init(|| format_cli_version(&BuildInfo::get(), harness_source_id()))
+}
+
+/// Keep the first version token compatible with package installation checks
+pub fn cli_long_version() -> &'static str {
+    CLI_LONG_VERSION.get_or_init(|| {
+        format!(
+            "{}\nHarness: {}\nSource: {}",
+            env!("CARGO_PKG_VERSION"),
+            cli_version(),
+            harness_source_id().unwrap_or("unavailable")
+        )
+    })
+}
+
+fn format_cli_version(info: &BuildInfo, source_id: Option<&str>) -> String {
+    let commit = info.build_commit();
+    let revision = if commit.len() == 40 && commit.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        &commit[..12]
+    } else {
+        "unidentified"
+    };
+    let mut version = format!("{}+sultan.{revision}", env!("CARGO_PKG_VERSION"));
+    if let Some(source) = source_id {
+        version.push('.');
+        version.push_str(&source[..source.len().min(16)]);
+    }
+    version
 }
 
 /// The packaged release version and build provenance for the current runtime.

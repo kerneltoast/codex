@@ -114,6 +114,7 @@ use codex_protocol::user_input::UserInput;
 #[clap(
     author,
     version,
+    long_version = codex_build_info::cli_long_version(),
     // If a sub‑command is given, ignore requirements of the default args.
     subcommand_negates_reqs = true,
     // The executable is sometimes invoked via a platform‑specific name like
