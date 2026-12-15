@@ -961,6 +961,10 @@ impl MessageProcessor {
         session_state: &ConnectionSessionState,
     ) {
         session_state.disconnect.cancel();
+        // Retire subscriptions before waiting for in-flight handlers. A draining
+        // resume must not reattach a disconnected client or keep routing thread
+        // updates to its closed transport.
+        let disconnected_threads = self.thread_processor.detach_connection(connection_id).await;
         self.outgoing.stop_connection_replays(connection_id).await;
         session_state.rpc_gate.close().await;
         self.account_processor
@@ -991,7 +995,9 @@ impl MessageProcessor {
         self.process_exec_processor
             .connection_closed(connection_id)
             .await;
-        self.thread_processor.connection_closed(connection_id).await;
+        self.thread_processor
+            .connection_closed(disconnected_threads)
+            .await;
     }
 
     pub(crate) fn subscribe_running_assistant_turn_count(&self) -> watch::Receiver<usize> {

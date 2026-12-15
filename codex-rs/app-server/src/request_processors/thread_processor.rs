@@ -4221,12 +4221,15 @@ impl ThreadRequestProcessor {
             .await;
     }
 
-    pub(crate) async fn connection_closed(&self, connection_id: ConnectionId) {
-        let thread_ids = self
-            .thread_state_manager
+    pub(crate) async fn detach_connection(&self, connection_id: ConnectionId) -> Vec<ThreadId> {
+        self.thread_state_manager
             .remove_connection(connection_id)
-            .await;
+            .await
+    }
 
+    pub(crate) async fn connection_closed(&self, thread_ids: Vec<ThreadId>) {
+        // This reconciliation may wait for goal/resume work from an in-flight
+        // RPC. Run it after those handlers drain, with subscribers already gone.
         for thread_id in thread_ids {
             let _goal_resume_guard = self.thread_state_manager.lock_goal_resume(thread_id).await;
             if self.thread_manager.get_thread(thread_id).await.is_err()

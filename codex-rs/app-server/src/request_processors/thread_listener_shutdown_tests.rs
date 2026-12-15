@@ -494,9 +494,10 @@ async fn listener_shutdown_releases_runtime_and_preserves_other_subscribers(
                 .collect::<HashSet<_>>(),
             HashSet::from([disconnecting_connection_id, remaining_connection_id]),
         );
-        processor
-            .connection_closed(disconnecting_connection_id)
+        let disconnected_threads = processor
+            .detach_connection(disconnecting_connection_id)
             .await;
+        processor.connection_closed(disconnected_threads).await;
         assert_eq!(
             thread_state_manager
                 .subscribed_connection_ids(thread_id)
