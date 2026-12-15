@@ -149,6 +149,7 @@ impl StepContext {
             self.active_collaboration_mode
                 .map(|_| self.settings.effective_collaboration_mode()),
         );
+        item.effort = self.settings.reasoning_effort().cloned();
         item.realtime_active = Some(self.realtime.active);
         item
     }

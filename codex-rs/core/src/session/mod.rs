@@ -2422,12 +2422,20 @@ impl Session {
     /// other locks, or call back into `Session`.
     ///
     /// Returns any host receipt for the caller to await when it needs acknowledgment.
+    #[expect(
+        clippy::await_holding_invalid_type,
+        reason = "persistent effort publication follows the active_turn then state lock order"
+    )]
     async fn update_settings_if(
         &self,
         updates: SessionSettingsUpdate,
         should_commit: impl FnOnce(&SessionConfiguration, &SessionConfiguration) -> bool + Send,
     ) -> ConstraintResult<Option<SessionSettingsCommit>> {
         let notify_config_contributors = !self.services.extensions.config_contributors().is_empty();
+        // A full collaboration mode includes an explicit effort selection. Other settings
+        // updates (including catalog normalization) must not overwrite a live turn's choice.
+        let updates_active_effort = updates.step_settings.effort.is_some()
+            || updates.step_settings.collaboration_mode.is_some();
         let windows_sandbox_changed;
         let (
             commit,
@@ -2437,6 +2445,9 @@ impl Session {
             mcp_inputs_changed,
             credential_masking_warning,
         ) = {
+            // Match step capture and live turn updates: publish the persistent selection and
+            // next-request effort together, with no awaits after taking both locks.
+            let active = self.active_turn.lock().await;
             let mut state = self.state.lock().await;
             let mut updated =
                 match self.apply_session_settings(&state.session_configuration, &updates) {
@@ -2491,6 +2502,16 @@ impl Session {
                 self.services
                     .turn_environments
                     .update_configured_selections(&updated.environments);
+            }
+            if updates_active_effort
+                && let Some(task) = active.as_ref().and_then(|active| active.task.as_ref())
+                && !task.cancellation_token.is_cancelled()
+            {
+                let current = task.turn_context.next_step_settings.load_full();
+                let next = current.with_reasoning_effort(
+                    updated.step_settings.collaboration_mode.reasoning_effort(),
+                );
+                task.turn_context.next_step_settings.store(Arc::new(next));
             }
             state.session_configuration = updated;
             let explicit_service_tier = updates.step_settings.service_tier.is_some();

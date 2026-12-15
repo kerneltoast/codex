@@ -130,6 +130,17 @@ impl ResolvedStepSettings {
         next
     }
 
+    /// An effort-only publication can be merged into a sparse settings update
+    pub(super) fn differs_only_in_reasoning_effort(&self, other: &Self) -> bool {
+        let mut selected = self.selected.as_ref().clone();
+        selected.collaboration_mode.settings.reasoning_effort = other.reasoning_effort().cloned();
+        selected == *other.selected
+            && Arc::ptr_eq(&self.model_info, &other.model_info)
+            && self.reasoning_summary == other.reasoning_summary
+            && self.service_tier == other.service_tier
+            && self.mcp_approvals_reviewer_override == other.mcp_approvals_reviewer_override
+    }
+
     /// Change only the selected effort, retaining the model and every other captured choice.
     /// A simultaneous thread model change still belongs to the next turn; normalize its effort
     /// against this request's pinned model instead of adopting that model's metadata.

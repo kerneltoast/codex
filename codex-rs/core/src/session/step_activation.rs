@@ -382,16 +382,26 @@ impl Session {
         }
         // Client submissions are serialized, but a confirmed tool call can
         // publish while another update is resolving its model outside the lock.
-        if !Arc::ptr_eq(current, &task.turn_context.next_step_settings.load()) {
+        let latest = task.turn_context.next_step_settings.load_full();
+        if !Arc::ptr_eq(current, &latest)
+            && (update.effort.is_some() || !current.differs_only_in_reasoning_effort(&latest))
+        {
             return TurnSettingsUpdateOutcome::Rejected {
                 reason: "Turn settings changed concurrently. Retry the update.".into(),
             };
         }
-        let updated_settings = match prepared {
+        let mut updated_settings = match prepared {
             Ok(settings) => settings,
             Err(reason) => return TurnSettingsUpdateOutcome::Rejected { reason },
         };
-        let candidate_settings = updated_settings.as_ref().unwrap_or(current.as_ref());
+        if update.effort.is_none()
+            && let Some(settings) = &mut updated_settings
+        {
+            // Only an update that omitted effort can merge a newer selection.
+            // Normalize it against the prepared model before validation.
+            *settings = settings.with_reasoning_effort(latest.reasoning_effort().cloned());
+        }
+        let candidate_settings = updated_settings.as_ref().unwrap_or(latest.as_ref());
 
         // Recheck the latest rules before applying the update.
         // Managed requirements can change during model lookup. Keep the live authorization and

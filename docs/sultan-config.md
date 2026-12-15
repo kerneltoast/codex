@@ -75,6 +75,26 @@ A checkpoint is not a verbatim archive. Codex can include a limited selection
 of earlier user messages alongside it. Don't rely on those quotations or the
 summary to preserve every detail of an earlier request.
 
+## Reasoning effort during a turn
+
+Changing the selected reasoning effort applies to the next ordinary model request
+or compaction request in the running turn. A request already in progress retains
+its captured effort, including transport retries of the same summary. The
+new selection is also saved for subsequent turns and resume. Clearing the effort
+selection follows the current model's default.
+
+An effort edit does not switch the active model, collaboration mode, permissions,
+or other turn settings. If a model and effort are selected together, the running
+turn applies the effort within its current model's supported range; the selected
+model remains a default for future turns.
+
+With trusted reasoning configuration updates enabled and supported, the request's
+top-level effort stays pinned for the context window to preserve prefix caching.
+The new effective effort is carried by a harness-authored configuration update
+in the next request's input, including a private summary request. Successful
+compaction permits a new request-level baseline. Pro mode and models without
+configuration-update support send the selected effort directly in the request.
+
 ## Pro reasoning
 
 Use `model_pro_reasoning = true` or `codex -c model_pro_reasoning=true` with

@@ -311,6 +311,13 @@ async fn build_and_install_compaction(
         )
     };
 
+    // A settings edit accepted while the summary was in flight belongs to the new window.
+    // Keep its request frozen, but publish the latest effort in the replacement checkpoint.
+    let refreshed_replacement_step = sess
+        .capture_latest_reasoning_effort(replacement_step_context)
+        .await
+        .inspect_err(|error| diagnostics.failed(error))?;
+    let replacement_step_context = &refreshed_replacement_step;
     let (model_info, cutoff_world_state) = prepared_prefix
         .as_ref()
         .map(|(model, state)| (model.as_ref(), state.as_ref()))

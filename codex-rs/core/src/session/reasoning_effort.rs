@@ -6,6 +6,11 @@
 //! Fixed-effort workers always use their selected request-level effort.
 //! Unsupported models use selected request effort without rewriting saved updates.
 //! A provider catalog can retire a request pin that is invalid for a new step.
+//! Persistent effort selections also reach the next request of an already-running turn.
+//! The selected effort and its trusted override can change while the request-level pin stays
+//! fixed, preserving the cached prefix on backends that support configuration updates.
+
+use std::sync::Arc;
 
 use super::session::Session;
 use super::step_context::StepContext;
@@ -13,8 +18,11 @@ use super::step_settings::ResolvedStepSettings;
 use super::turn_context::TurnContext;
 use crate::context_manager::ContextManager;
 use crate::state::ReasoningEffortPin;
+use codex_async_utils::OrCancelExt;
 use codex_history::CodexHarnessMetadata;
 use codex_history::ResponseItemEnvelope;
+use codex_protocol::error::CodexErr;
+use codex_protocol::error::Result as CodexResult;
 use codex_protocol::models::ConfigurationReasoning;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::openai_models::ModelOrigin;
@@ -35,6 +43,72 @@ impl Session {
             pin @ ReasoningEffortPin::Active { .. } => Some(pin.clone()),
             ReasoningEffortPin::Unset | ReasoningEffortPin::Compacted => None,
         }
+    }
+
+    /// Refresh effort and the active credential's window limit at a new request boundary
+    #[expect(
+        clippy::await_holding_invalid_type,
+        reason = "effort capture follows the active_turn then state publication lock order"
+    )]
+    pub(crate) async fn capture_latest_reasoning_effort(
+        &self,
+        step_context: &Arc<StepContext>,
+    ) -> CodexResult<Arc<StepContext>> {
+        if step_context.turn_cancellation.is_cancelled() {
+            return Err(CodexErr::TurnAborted);
+        }
+        let active = self
+            .active_turn
+            .lock()
+            .or_cancel(&step_context.turn_cancellation)
+            .await?;
+        let state = self
+            .state
+            .lock()
+            .or_cancel(&step_context.turn_cancellation)
+            .await?;
+        if step_context.turn_cancellation.is_cancelled() {
+            return Err(CodexErr::TurnAborted);
+        }
+        let turn = active
+            .as_ref()
+            .and_then(|active| active.task.as_ref())
+            .filter(|task| {
+                task.turn_context.sub_id == step_context.turn.sub_id
+                    && !task.cancellation_token.is_cancelled()
+                    && !step_context.turn_cancellation.is_cancelled()
+            })
+            // A previous-model compaction has a derived context for this same turn. Read the
+            // running turn's selection while retaining the compactor's model below.
+            .map_or(&step_context.turn, |task| &task.turn_context);
+        let selected = turn.next_step_settings.load_full();
+        let mut settings = step_context
+            .settings
+            .with_reasoning_effort(selected.reasoning_effort().cloned());
+        settings.model_info = step_context.turn.model_for_current_auth(&settings);
+        crate::agent::child_config::check_subagent_dispatch(
+            &step_context.turn.session_source,
+            state.session_configuration.thread_source.as_ref(),
+            settings.reasoning_effort(),
+            &settings.model_info,
+        )
+        .map_err(CodexErr::InvalidRequest)?;
+        let window_changed = !Arc::ptr_eq(&settings.model_info, &step_context.settings.model_info);
+        if !window_changed
+            && settings.reasoning_effort() == step_context.settings.reasoning_effort()
+        {
+            return Ok(Arc::clone(step_context));
+        }
+        let mut next = step_context.as_ref().clone();
+        if window_changed {
+            next.token_budget = super::token_budget::resolve_token_budget(
+                next.turn.configured_token_budget.as_ref(),
+                next.turn.use_model_token_budget_defaults,
+                &settings.model_info,
+            );
+        }
+        next.settings = Arc::new(settings);
+        Ok(Arc::new(next))
     }
 
     /// Establishes the selected effort in surviving history, independent of replayed settings.

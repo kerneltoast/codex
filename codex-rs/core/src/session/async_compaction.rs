@@ -86,6 +86,9 @@ pub(super) async fn maybe_start(
         return;
     }
 
+    let Ok(step_context) = sess.capture_latest_reasoning_effort(step_context).await else {
+        return;
+    };
     sess.record_compaction_reasoning_effort_override(&step_context.turn, &step_context.settings)
         .await;
     let base_instructions = sess.get_prompt_base_instructions().await;
@@ -113,7 +116,7 @@ pub(super) async fn maybe_start(
             sess.compaction_reasoning_effort(&step_context.settings, &state.reasoning_effort_pin);
         let prepared_input = capture_background_input(
             sess,
-            step_context,
+            &step_context,
             state.history.clone(),
             request_effort,
             base_instructions,
@@ -136,7 +139,7 @@ pub(super) async fn maybe_start(
     // attribution is captured. Keep normalization before attribution capture.
     let prepared_input = prepared_input.await;
     let task_session = Arc::clone(sess);
-    let task_step = Arc::clone(step_context);
+    let task_step = Arc::clone(&step_context);
     let cutoff_world_state = Arc::clone(world_state);
     let storage_originator = AuthStorageOriginator::from_client_name(&turn_context.originator);
     let task = async move {

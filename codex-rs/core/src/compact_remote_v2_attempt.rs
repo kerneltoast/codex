@@ -150,6 +150,20 @@ pub(super) async fn run_remote_compact_v2_attempt(
     if let Some(budget) = budget {
         budget.check_window().map_err(AttemptError::Terminal)?;
     }
+    // Background attempts already own a history/effort snapshot. Foreground compaction can
+    // follow a long tool step, so capture a newer effort before copying its prompt history.
+    let refreshed_step = match &input {
+        RemoteCompactV2AttemptInput::Foreground { .. } => Some(
+            sess.capture_latest_reasoning_effort(step_context)
+                .await
+                .map_err(|error| AttemptError::Initial {
+                    error,
+                    rejected_user_history: false,
+                })?,
+        ),
+        RemoteCompactV2AttemptInput::Background(_) => None,
+    };
+    let step_context = refreshed_step.as_ref().unwrap_or(step_context);
     let turn_context = &step_context.turn;
     let mut owned_client_session = None;
     let (

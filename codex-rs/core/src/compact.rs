@@ -266,6 +266,7 @@ async fn run_compact_task_inner_impl(
     world_state: Arc<WorldState>,
     compaction_metadata: CompactionTurnMetadata,
 ) -> CodexResult<()> {
+    let step_context = sess.capture_latest_reasoning_effort(&step_context).await?;
     let turn_context = Arc::clone(&step_context.turn);
     let budget = ChildCompactionBudget::for_step(&replacement_step_context);
     if let Some(budget) = budget {
@@ -345,6 +346,11 @@ async fn run_compact_task_inner_impl(
     let custom = !writer.request.uses_structured_history();
     let new_history = foreground::replacement(&sess, &history, summary, custom, budget);
     let rendered = world_state.render_full_with_host_roster().await;
+    // The completed summary keeps its original request effort. The replacement window
+    // starts with any newer effort accepted while that summary was being generated.
+    let replacement_step_context = sess
+        .capture_latest_reasoning_effort(&replacement_step_context)
+        .await?;
     let (updates, world_state_baseline) = sess
         .assemble_initial_context(
             &replacement_step_context,

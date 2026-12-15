@@ -1105,7 +1105,8 @@ impl CodexThread {
         self.session.preview_settings(&updates).await
     }
 
-    /// Queues settings for future turns and waits for Core to accept or reject them.
+    /// Queues settings and waits for Core to accept or reject them. Effort also applies to the
+    /// next model request in an active turn; other selections remain defaults for future turns.
     /// Rejections are returned to the caller instead of emitted as thread errors. A host-root
     /// service-tier update also waits for local host acceptance outside Core's submission loop.
     /// A handoff error leaves the settings committed locally. Callers can retry the same tier.

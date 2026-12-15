@@ -256,8 +256,8 @@ impl PreparedTurnInputSettings {
         Ok(Some(turn_context))
     }
 
-    /// Applies only persistent settings after steering succeeds. The active
-    /// turn keeps its existing context; subsequent turns see the update.
+    /// Applies persistent settings after steering succeeds. Effort also applies
+    /// to the next model request; other active-turn settings keep their context.
     async fn apply_steered(self, session: &Session, submission_id: String) -> CodexResult<()> {
         let Some(thread_settings_update) = self.thread_settings_update else {
             return Ok(());

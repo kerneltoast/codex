@@ -684,6 +684,8 @@ pub(crate) async fn run_turn(
                 .await?
             }
         };
+        // The first step may have been prepared before hooks or pre-turn work
+        let step_context = sess.capture_latest_reasoning_effort(&step_context).await?;
         let window = step_context.settings.model_info.usable_context_window();
         let window_shrank =
             window.is_some_and(|current| previous_window.is_none_or(|old| current < old));
@@ -723,6 +725,7 @@ pub(crate) async fn run_turn(
                 continue;
             }
         }
+        sess.set_last_known_step_context(&step_context).await;
         // A decision can arrive while the model is writing a text-only reply.
         let prompt_pending_before_sampling = turn_context
             .retained_prompts
