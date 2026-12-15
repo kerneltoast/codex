@@ -24,6 +24,7 @@ const COORDINATION_LOCK_FILE: &str = ".coordination.lock";
 pub struct WriterLockCoordinator {
     directory: PathBuf,
     cleanup_attempted: AtomicBool,
+    diagnostics: codex_diagnostics::harness::DiagnosticsLog,
 }
 
 /// Keeps a thread owned until all file work has finished.
@@ -31,6 +32,8 @@ pub struct WriterLockGuard {
     coordinator: Arc<WriterLockCoordinator>,
     path: PathBuf,
     file: Option<File>,
+    thread_id: ThreadId,
+    acquired_at: Option<Instant>,
 }
 
 impl WriterLockCoordinator {
@@ -39,6 +42,7 @@ impl WriterLockCoordinator {
         Self {
             directory: codex_home.join(WRITER_LOCK_DIR),
             cleanup_attempted: AtomicBool::new(false),
+            diagnostics: codex_diagnostics::harness::DiagnosticsLog::new(codex_home),
         }
     }
 
@@ -59,7 +63,7 @@ impl WriterLockCoordinator {
         } else {
             Self::wait_for_coordination(|| file.try_lock_shared())?;
         }
-        self.acquire_thread_lock(thread_id, file)
+        self.acquire_thread_lock(thread_id, file, /*record_ownership*/ true)
     }
 
     /// A scan can retry later. Skip busy writers and avoid waiting for home coordination
@@ -70,13 +74,15 @@ impl WriterLockCoordinator {
     ) -> io::Result<WriterLockGuard> {
         let file = self.open_coordination()?;
         file.try_lock_shared()?;
-        self.acquire_thread_lock(thread_id, file)
+        // Repair probes neither claim a session nor wait for the diagnostic log
+        self.acquire_thread_lock(thread_id, file, /*record_ownership*/ false)
     }
 
     fn acquire_thread_lock(
         self: &Arc<Self>,
         thread_id: ThreadId,
         _coordination_lock: File,
+        record_ownership: bool,
     ) -> io::Result<WriterLockGuard> {
         let path = self.directory.join(format!("{thread_id}.lock"));
         let file = OpenOptions::new()
@@ -95,6 +101,15 @@ impl WriterLockCoordinator {
         match file.try_lock() {
             Ok(()) => {}
             Err(std::fs::TryLockError::WouldBlock) => {
+                if record_ownership {
+                    self.diagnostics.record(
+                        "thread_writer_conflict",
+                        serde_json::json!({
+                            "thread_id": thread_id,
+                            "lock_path": path,
+                        }),
+                    );
+                }
                 return Err(io::Error::new(
                     io::ErrorKind::WouldBlock,
                     format!("thread {thread_id} already has an active writer"),
@@ -108,10 +123,21 @@ impl WriterLockCoordinator {
             }
         }
 
+        if record_ownership {
+            self.diagnostics.record(
+                "thread_writer_acquired",
+                serde_json::json!({
+                    "thread_id": thread_id,
+                    "lock_path": path,
+                }),
+            );
+        }
         Ok(WriterLockGuard {
             coordinator: Arc::clone(self),
             path,
             file: Some(file),
+            thread_id,
+            acquired_at: record_ownership.then(Instant::now),
         })
     }
 
@@ -224,6 +250,26 @@ impl WriterLockCoordinator {
 
 impl Drop for WriterLockGuard {
     fn drop(&mut self) {
+        self.cleanup();
+        // Error and contended-coordination paths leave a stale file, but closing
+        // the descriptor still releases ownership before recording that fact.
+        drop(self.file.take());
+        let Some(acquired_at) = self.acquired_at else {
+            return;
+        };
+        self.coordinator.diagnostics.record(
+            "thread_writer_released",
+            serde_json::json!({
+                "thread_id": self.thread_id,
+                "lock_path": self.path,
+                "held_duration_ms": acquired_at.elapsed().as_millis(),
+            }),
+        );
+    }
+}
+
+impl WriterLockGuard {
+    fn cleanup(&mut self) {
         let coordination_lock = match self.coordinator.open_coordination() {
             Ok(lock) => lock,
             Err(err) => {

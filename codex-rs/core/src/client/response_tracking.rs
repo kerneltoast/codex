@@ -3,6 +3,7 @@
 use super::CurrentClientSetup;
 use super::ModelClient;
 use super::OpenedModelResponse;
+use super::RequestDiagnostics;
 use super::ResponseDelivery;
 use crate::api_cost::ApiCostRequest;
 use codex_api::ResponsesApiRequest;
@@ -17,6 +18,7 @@ use tokio::sync::oneshot;
 pub(super) struct ResponseTracking {
     pub(super) request: Option<ApiCostRequest>,
     opening: Option<ApiCostOpeningGuard>,
+    pub(super) diagnostics: Option<RequestDiagnostics>,
 }
 
 impl ResponseTracking {

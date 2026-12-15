@@ -5115,6 +5115,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "chrono",
+ "codex-diagnostics",
  "codex-extension-items",
  "codex-file-search",
  "codex-git-utils",

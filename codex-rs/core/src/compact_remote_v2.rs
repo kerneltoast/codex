@@ -336,6 +336,7 @@ async fn run_remote_compaction_request_v2(
                 &step_context.session_telemetry,
                 SamplingOptions {
                     reasoning_effort: effort,
+                    selected_reasoning_effort: settings.effective_reasoning_effort(),
                     reasoning_summary: settings.reasoning_summary,
                     service_tier: settings.service_tier.clone(),
                 },
@@ -375,6 +376,7 @@ async fn run_remote_compaction_request_v2(
                 reasoning_effort: sess
                     .reasoning_effort_for_request(settings, RequestEffortUsage::Compaction)
                     .await,
+                selected_reasoning_effort: settings.effective_reasoning_effort(),
                 reasoning_summary: settings.reasoning_summary,
                 service_tier: step_context.settings.service_tier.clone(),
             },

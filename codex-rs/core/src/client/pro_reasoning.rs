@@ -5,6 +5,8 @@ use std::time::Duration;
 
 impl ModelClient {
     pub fn with_pro_reasoning(mut self, config: &crate::config::Config) -> Self {
+        self.requested_pro_reasoning = Some(config.model_pro_reasoning);
+        self.configured_provider_id = Some(config.model_provider_id.clone());
         self.model_pro_reasoning = config.model_pro_reasoning
             && config.model_provider_id == codex_model_provider_info::OPENAI_PROVIDER_ID
             && self.state.provider.info().is_openai();

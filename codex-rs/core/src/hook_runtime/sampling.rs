@@ -22,6 +22,7 @@ use codex_protocol::protocol::HookEventName;
 use codex_protocol::protocol::HookExecutionMode;
 use codex_protocol::protocol::HookRunStatus;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -31,6 +32,7 @@ pub(crate) struct SamplingRequest {
     id: Uuid,
     attempts: u32,
     kind: SamplingKind,
+    output_started: Option<Arc<AtomicBool>>,
 }
 
 impl SamplingRequest {
@@ -39,6 +41,7 @@ impl SamplingRequest {
             id: Uuid::new_v4(),
             attempts: 0,
             kind,
+            output_started: None,
         }
     }
 
@@ -84,8 +87,11 @@ impl SamplingRequest {
         let pre_mode = hooks.execution_mode_for_event(HookEventName::PreModelRequest);
         let post_mode = hooks.execution_mode_for_event(HookEventName::PostModelRequest);
         let send = crate::client::track_api_cost_opening(session, &step.turn, send);
+        let output_started = self.output_started.clone();
         if pre_mode.is_none() && post_mode.is_none() {
-            return send.await?.deliver(&mut None, sampling_turn, settlement);
+            return send
+                .await?
+                .deliver(&mut None, sampling_turn, settlement, output_started);
         }
         let subagent = thread_spawn_subagent_hook_context(session, &step.turn);
         let input = ModelRequestHookInput {
@@ -119,9 +125,9 @@ impl SamplingRequest {
         if pre_mode.is_some() {
             run_model_request_hooks(session, step, &hooks, input).await;
         }
-        let stream = send
-            .await
-            .and_then(|opened| opened.deliver(&mut attempt, sampling_turn, settlement));
+        let stream = send.await.and_then(|opened| {
+            opened.deliver(&mut attempt, sampling_turn, settlement, output_started)
+        });
         if let Err(error) = &stream
             && let Some(mut attempt) = attempt
             && let Some(hooks) = attempt.start_post_hooks(ModelRequestHookEvent::failed(error))

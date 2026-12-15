@@ -926,6 +926,7 @@ async fn drain_to_completed(
                             RequestEffortUsage::Compaction,
                         )
                         .await,
+                    selected_reasoning_effort: settings.effective_reasoning_effort(),
                     reasoning_summary: turn_context.reasoning_summary(),
                     service_tier: turn_context.config.service_tier.clone(),
                 },

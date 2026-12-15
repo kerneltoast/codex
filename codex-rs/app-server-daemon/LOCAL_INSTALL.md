@@ -106,3 +106,10 @@ inherited server or environment. No Desktop process is stopped by this mechanism
 This coordination does not alter thread writer locks or change an already
 running older helper. A thread owned by a separate embedded server still belongs
 to that server. `--no-daemon` deliberately starts such an embedded runtime.
+
+Durable records in `CODEX_HOME/diagnostics` identify relay process/build, managed
+installation and environment, local ownership, connection attempts, HTTP status
+and request IDs, reconnects, peer close codes, phone request routing, thread
+resume attachment, and writer acquisition/conflict/release. These records omit
+phone message bodies and credentials. Their bounded retention is independent of
+the `RUST_LOG` setting.

@@ -3475,6 +3475,7 @@ async fn try_run_sampling_request(
                 &step_context.session_telemetry,
                 SamplingOptions {
                     reasoning_effort: effort.clone(),
+                    selected_reasoning_effort: step_context.settings.effective_reasoning_effort(),
                     reasoning_summary: step_context.settings.reasoning_summary,
                     service_tier: step_context.settings.service_tier.clone(),
                 },

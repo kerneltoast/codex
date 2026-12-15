@@ -29,6 +29,9 @@ use http::StatusCode;
 use tokio::time::Instant;
 use tracing::warn;
 
+mod diagnostics;
+use diagnostics::RetryDiagnostics;
+
 const LONG_RETRY_WAIT: Duration = Duration::from_secs(10);
 const MAX_CAPACITY_RETRIES: u64 = 60;
 const CAPACITY_RETRY_DELAY: Duration = Duration::from_secs(5);
@@ -129,6 +132,13 @@ pub(crate) async fn handle_response_stream_error(
             (RetryOperation::RemoteCompactionV2, Some(phase))
         }
     };
+    let post_turn = matches!(phase, Some(CompactionPhase::PostTurn));
+    let mut max_retries = turn_context.provider.info().stream_max_retries();
+    if post_turn && matches!(request, ResponsesStreamRequest::RemoteCompactionV2(_)) {
+        max_retries = max_retries.min(MAX_POST_TURN_REMOTE_COMPACTION_RETRIES);
+    }
+    let mut diagnostics =
+        RetryDiagnostics::new(sess, turn_context, request, &err, retry_state, max_retries);
     if matches!(request, ResponsesStreamRequest::Sampling)
         && matches!(err.details(), CodexErrorDetails::ContentFilter)
     {
@@ -152,6 +162,7 @@ pub(crate) async fn handle_response_stream_error(
     {
         if retry_state.capacity_retries >= MAX_CAPACITY_RETRIES {
             remember_retry_advice(sess, turn_context, &err);
+            diagnostics.finished("exhausted");
             return Err(err);
         }
         retry_state.capacity_retries += 1;
@@ -173,16 +184,18 @@ pub(crate) async fn handle_response_stream_error(
         .await;
         let delay = retry_at.saturating_duration_since(Instant::now());
         codex_client::record_retry!(retry_count, delay, operation);
+        diagnostics.scheduled("capacity", delay);
         tokio::time::sleep_until(retry_at).await;
+        diagnostics.finished("retry");
         return Ok(());
     }
     let retry_count = retry_state.retries.saturating_add(1);
     let Some(delay) = err.retry_delay(retry_count) else {
+        diagnostics.finished("terminal");
         return Err(err);
     };
     let retry_after = err.retry_after();
 
-    let post_turn = matches!(phase, Some(CompactionPhase::PostTurn));
     if turn_context
         .config
         .features
@@ -203,24 +216,30 @@ pub(crate) async fn handle_response_stream_error(
             .await;
         retry_state.connection_retries = retry_state.connection_retries.saturating_add(1);
         codex_client::record_retry!(retry_state.connection_retries, retry_delay, operation);
+        diagnostics.scheduled("connection", retry_delay);
         tokio::time::sleep(retry_delay).await;
         retry_state.connection_retry_delay = retry_delay
             .saturating_mul(2)
             .min(MAX_CONNECTION_RETRY_DELAY);
+        diagnostics.finished("retry");
         return Ok(());
     }
 
-    let mut max_retries = turn_context.provider.info().stream_max_retries();
-    if post_turn && matches!(request, ResponsesStreamRequest::RemoteCompactionV2(_)) {
-        max_retries = max_retries.min(MAX_POST_TURN_REMOTE_COMPACTION_RETRIES);
-    }
     let requires_http_fallback = err.requires_http_fallback();
     let switched = (requires_http_fallback || retry_state.retries >= max_retries)
         && client_session.try_switch_fallback_transport(&turn_context.session_telemetry, &err);
     if switched {
         // Changing transport must not bypass the server's retry deadline.
         if let Some(retry_after) = retry_after {
+            diagnostics.scheduled(
+                "http_fallback",
+                retry_after
+                    .deadline()
+                    .saturating_duration_since(Instant::now()),
+            );
             tokio::time::sleep_until(retry_after.deadline()).await;
+        } else {
+            diagnostics.scheduled("http_fallback", Duration::ZERO);
         }
         sess.send_event(
             turn_context,
@@ -233,6 +252,7 @@ pub(crate) async fn handle_response_stream_error(
     // Another request can already have switched this session to HTTP.
     if switched || requires_http_fallback {
         retry_state.retries = 0;
+        diagnostics.finished("http_fallback");
         return Ok(());
     }
 
@@ -269,11 +289,14 @@ pub(crate) async fn handle_response_stream_error(
         let retry_at = retry_after.map(RetryAfter::deadline).unwrap_or(now + delay);
         let delay = retry_at.saturating_duration_since(now);
         codex_client::record_retry!(retry_count, delay, operation);
+        diagnostics.scheduled("stream", delay);
         tokio::time::sleep_until(retry_at).await;
+        diagnostics.finished("retry");
         return Ok(());
     }
 
     remember_retry_advice(sess, turn_context, &err);
+    diagnostics.finished("exhausted");
     Err(err)
 }
 

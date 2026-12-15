@@ -30,9 +30,12 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::sync::OnceLock;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 
 mod http_transport;
 mod pro_reasoning;
+mod request_diagnostics;
 mod response_delivery;
 mod response_tracking;
 #[path = "client_tool_metadata.rs"]
@@ -40,6 +43,7 @@ mod tool_metadata;
 
 pub(crate) use http_transport::ResponsesTurnState;
 use http_transport::TransportPreparation;
+use request_diagnostics::RequestDiagnostics;
 use response_delivery::ResponseDelivery;
 use response_tracking::ResponseTracking;
 pub(crate) use response_tracking::track_api_cost_opening;
@@ -81,6 +85,7 @@ use codex_api::auth_header_telemetry;
 use codex_api::build_session_headers;
 use codex_api::create_text_param_for_request;
 use codex_api::response_create_client_metadata;
+use codex_diagnostics::harness::DiagnosticsLog;
 use codex_http_client::HttpClientFactory;
 use codex_login::AuthManager;
 use codex_login::CodexAuth;
@@ -381,6 +386,9 @@ pub struct ModelClient {
     usage_attribution_policy: UsageAttributionPolicy,
     state: Arc<ModelClientState>,
     model_pro_reasoning: bool,
+    // Diagnostic provenance must survive provider/model eligibility filtering
+    requested_pro_reasoning: Option<bool>,
+    configured_provider_id: Option<String>,
     agent_identity_policy: AgentIdentityAuthPolicy,
     prompt_cache_key_policy: PromptCacheKey,
     session_id_override: Option<String>,
@@ -388,6 +396,7 @@ pub struct ModelClient {
     event_sender: Option<Sender<ProtocolEvent>>,
     http_client_factory: HttpClientFactory,
     restored_history: bool,
+    harness_diagnostics: Option<DiagnosticsLog>,
     request_contributors: Vec<Arc<dyn codex_extension_api::ModelRequestContributor>>,
     budget_policy: Option<crate::rollout_budget::ThreadBudgetPolicy>,
     executed_tool_calls: Option<ExecutedToolCalls>,
@@ -468,7 +477,9 @@ enum HttpFallback {
 #[derive(Debug, Default)]
 struct WebsocketSession {
     connection: Option<ApiWebSocketConnection>,
+    connection_id: Option<String>,
     connected_at: Option<Instant>,
+    connect_duration: Option<Duration>,
     session_attribution_route_allowed: bool,
     // Outer None means no successful handshake yet. The inner revision is optional for
     // providers without managed auth. Keep it across resets so retries compare to the last socket.
@@ -672,6 +683,10 @@ impl WebsocketSession {
 #[derive(Clone)]
 pub(crate) struct SamplingOptions {
     pub(crate) reasoning_effort: Option<ReasoningEffortConfig>,
+    /// Diagnostic-only effective selection captured by the step, including its default.
+    /// `None` means the caller did not supply a distinct selection, not that the baseline
+    /// necessarily describes it. Request formatting never reads this field.
+    pub(crate) selected_reasoning_effort: Option<ReasoningEffortConfig>,
     pub(crate) reasoning_summary: ReasoningSummaryConfig,
     pub(crate) service_tier: Option<String>,
 }
@@ -764,6 +779,8 @@ impl ModelClient {
                 last_inference_tools: StdMutex::new(None),
             }),
             model_pro_reasoning: false,
+            requested_pro_reasoning: None,
+            configured_provider_id: None,
             agent_identity_policy,
             prompt_cache_key_policy: PromptCacheKey::default(),
             session_id_override: None,
@@ -772,6 +789,7 @@ impl ModelClient {
             event_sender: None,
             http_client_factory,
             restored_history: false,
+            harness_diagnostics: None,
             request_contributors,
             budget_policy: None,
             executed_tool_calls: None,
@@ -1319,6 +1337,7 @@ impl ModelClient {
             auth_context,
             request_route_telemetry,
             auth_env_telemetry,
+            /*http_diagnostics*/ None,
         ));
         let request_telemetry: Arc<dyn RequestTelemetry> = telemetry;
         request_telemetry
@@ -1886,7 +1905,7 @@ impl ModelClient {
             OPENAI_BETA_HEADER,
             HeaderValue::from_static(RESPONSES_WEBSOCKETS_V2_BETA_HEADER_VALUE),
         );
-        if self.state.include_timing_metrics {
+        if self.include_responses_timing_metrics() {
             headers.insert(
                 X_RESPONSESAPI_INCLUDE_TIMING_METRICS_HEADER,
                 HeaderValue::from_static("true"),
@@ -2110,6 +2129,7 @@ impl ModelClientSession {
                     auth_context,
                     request_route_telemetry: RequestRouteTelemetry::for_endpoint("/responses"),
                     responses_headers: &responses_headers,
+                    diagnostics: None,
                     runtime_id: client_setup.runtime_id,
                 })
                 .await
@@ -2171,6 +2191,7 @@ impl ModelClientSession {
             request_route_telemetry,
             responses_headers,
             runtime_id,
+            diagnostics,
         } = params;
         let parent_routing_affinity = if is_guardian_reviewer(responses_headers) {
             responses_metadata.parent_routing_affinity.clone()
@@ -2222,6 +2243,17 @@ impl ModelClientSession {
             if !self.is_websocket_generation_active() {
                 return Ok(None);
             }
+            let connection_id = uuid::Uuid::new_v4().to_string();
+            let connect_started = Instant::now();
+            if let Some(diagnostics) = diagnostics {
+                diagnostics.event("model_request.connecting", serde_json::json!({
+                    "connection_id": connection_id,
+                    "reset_reason": if owner_changed { Some("auth_owner_changed") } else { reset_reason },
+                }));
+            }
+            // Route a replacement socket to the same turn before sending its
+            // first frame. Keep this out of the cached compatibility headers:
+            // learning a turn token must not itself force the next reconnect.
             headers.extend(responses_headers.clone());
             headers.extend(build_responses_headers(
                 None,
@@ -2247,6 +2279,9 @@ impl ModelClientSession {
             let new_conn = match result {
                 Ok(connection) => connection,
                 Err(err) => {
+                    if let Some(diagnostics) = diagnostics {
+                        diagnostics.opening_error(&err, connect_started.elapsed());
+                    }
                     if api_error_http_status(&err) != Some(StatusCode::UPGRADE_REQUIRED.as_u16()) {
                         return Err(err);
                     }
@@ -2261,7 +2296,9 @@ impl ModelClientSession {
             self.websocket_session.session_attribution_route_allowed = new_conn.uses_url_host()
                 && allows_tls_websocket_session_attribution(&provider_base_url);
             self.websocket_session.connection = Some(new_conn);
+            self.websocket_session.connection_id = Some(connection_id);
             self.websocket_session.connected_at = Some(Instant::now());
+            self.websocket_session.connect_duration = Some(connect_started.elapsed());
             self.websocket_session.last_connected_auth_revision = Some(auth_revision);
             self.websocket_session.parent_routing_affinity = parent_routing_affinity;
             self.websocket_session.responses_headers = responses_headers.clone();
@@ -2273,6 +2310,17 @@ impl ModelClientSession {
         } else {
             self.websocket_session
                 .set_connection_reused(/*connection_reused*/ true);
+        }
+
+        if let Some(diagnostics) = diagnostics {
+            diagnostics.connection(
+                self.websocket_session.connection_id.as_deref(),
+                self.websocket_session
+                    .connected_at
+                    .map(|started| started.elapsed()),
+                self.websocket_session.connection_reused(),
+                self.websocket_session.connect_duration,
+            );
         }
 
         Ok(self.websocket_session.connection.as_ref())
@@ -2308,7 +2356,7 @@ impl ResponsesHttpExecutor<'_> {
             turn.has_metadata_header = responses_metadata.has_turn_metadata()
         )
     )]
-    pub(crate) async fn stream_responses_http(
+    async fn stream_responses_http_inner(
         &self,
         turn_state: &mut ResponsesTurnState,
         expected_auth_owner: Option<AuthOwner>,
@@ -2319,6 +2367,7 @@ impl ResponsesHttpExecutor<'_> {
         sampling: SamplingOptions,
         responses_metadata: &CodexResponsesMetadata,
         inference_trace: &InferenceTraceContext,
+        diagnostics: Option<&RequestDiagnostics>,
     ) -> Result<OpenedModelResponse> {
         let auth_manager = self.client.state.provider.auth_manager();
         let mut auth_recovery = auth_manager
@@ -2367,6 +2416,7 @@ impl ResponsesHttpExecutor<'_> {
                 request_auth_context,
                 RequestRouteTelemetry::for_endpoint("/responses"),
                 self.client.state.auth_env_telemetry.clone(),
+                diagnostics.cloned(),
             );
             let compression = self.responses_request_compression(client_setup.auth.as_ref());
             let mut options = self
@@ -2416,6 +2466,9 @@ impl ResponsesHttpExecutor<'_> {
             )?;
             self.client
                 .validate_required_cyber_access_program(request.access_programs)?;
+            if let Some(diagnostics) = diagnostics {
+                diagnostics.prepared(&request);
+            }
             let history_ids = inference_trace.stripped_output_ids(&request.input);
             self.client
                 .prepare_response_items_for_request(&mut request.input);
@@ -2487,6 +2540,9 @@ impl ResponsesHttpExecutor<'_> {
             let http_completed = turn_state.http.start_request();
             let stream_result = client
                 .stream_request_with_observer(request, options, |wire| {
+                    if let Some(diagnostics) = diagnostics {
+                        diagnostics.encoded(wire.len());
+                    }
                     inference_trace_attempt.record_started(
                         wire.clone(),
                         self.client
@@ -2540,6 +2596,9 @@ impl ResponsesHttpExecutor<'_> {
                     continue;
                 }
                 Err(err) => {
+                    if let Some(diagnostics) = diagnostics {
+                        diagnostics.api_error(&err);
+                    }
                     let response_debug_context =
                         extract_response_debug_context_from_api_error(&err);
                     let err = self.client.state.provider.map_api_error(err);
@@ -2571,7 +2630,7 @@ impl ModelClientSession {
             websocket.warmup = warmup
         )
     )]
-    async fn stream_responses_websocket(
+    async fn stream_responses_websocket_inner(
         &mut self,
         prompt: &Arc<Prompt>,
         model_info: &ModelInfo,
@@ -2581,6 +2640,7 @@ impl ModelClientSession {
         warmup: bool,
         request_trace: Option<W3cTraceContext>,
         inference_trace: &InferenceTraceContext,
+        diagnostics: Option<&RequestDiagnostics>,
     ) -> Result<WebsocketStreamOutcome> {
         if !warmup
             && matches!(
@@ -2591,6 +2651,18 @@ impl ModelClientSession {
             // A long summary must not inherit the remaining lifetime of an ordinary
             // request's socket. Reset the socket and its incremental continuation,
             // while preserving this turn's routing token and the prompt cache key.
+            if let Some(diagnostics) = diagnostics {
+                diagnostics.event(
+                    "model_request.compaction_connection_refresh",
+                    serde_json::json!({
+                        "previous_connection_id": self.websocket_session.connection_id,
+                        "previous_connection_age_ms": self.websocket_session.connected_at
+                            .map(|started| started.elapsed().as_millis() as u64),
+                        "had_cached_connection": self.websocket_session.connection.is_some(),
+                        "turn_routing_preserved": self.turn_state.token.get().is_some(),
+                    }),
+                );
+            }
             self.websocket_session.reset(Some("compaction_refresh"));
         }
         let after_prewarm = !warmup && self.websocket_session.last_response_from_untraced_warmup;
@@ -2658,6 +2730,9 @@ impl ModelClientSession {
             )?;
             self.client
                 .validate_required_cyber_access_program(request.access_programs)?;
+            if let Some(diagnostics) = diagnostics {
+                diagnostics.prepared(&request);
+            }
             let mut websocket_metadata = responses_metadata.clone();
             websocket_metadata.routing_hint = self.client.build_routing_hint_header(
                 client_setup.auth.as_ref(),
@@ -2693,6 +2768,7 @@ impl ModelClientSession {
                     auth_context: request_auth_context,
                     request_route_telemetry: RequestRouteTelemetry::for_endpoint("/responses"),
                     responses_headers: &responses_headers,
+                    diagnostics,
                 })
                 .await
             {
@@ -2922,6 +2998,9 @@ impl ModelClientSession {
                     self.websocket_session.connection_reused(),
                     Some(Arc::clone(&self.turn_state.token)),
                     |wire| {
+                        if let Some(diagnostics) = diagnostics {
+                            diagnostics.encoded(wire.len());
+                        }
                         inference_trace_attempt.record_started(
                             wire.clone(),
                             self.client
@@ -2939,6 +3018,9 @@ impl ModelClientSession {
                         )
                     },
                     tracking.websocket_dispatch(),
+                    diagnostics
+                        .cloned()
+                        .map(|diagnostics| Arc::new(diagnostics) as Arc<dyn WebsocketTelemetry>),
                 )
                 .await;
             if let Some(original_item_ids) = original_item_ids {
@@ -2959,6 +3041,9 @@ impl ModelClientSession {
             self.websocket_session.last_request = Some(request);
             self.websocket_session.last_response_from_untraced_warmup = warmup;
             let stream_result = stream_result.map_err(|err| {
+                if let Some(diagnostics) = diagnostics {
+                    diagnostics.api_error(&err);
+                }
                 let response_debug_context = extract_response_debug_context_from_api_error(&err);
                 let err = self.client.state.provider.map_api_error(err);
                 inference_trace_attempt.record_failed(
@@ -2991,12 +3076,14 @@ impl ModelClientSession {
         auth_context: AuthRequestTelemetryContext,
         request_route_telemetry: RequestRouteTelemetry,
         auth_env_telemetry: AuthEnvTelemetry,
+        http_diagnostics: Option<RequestDiagnostics>,
     ) -> (Arc<dyn RequestTelemetry>, Arc<dyn SseTelemetry>) {
         let telemetry = Arc::new(ApiTelemetry::new(
             session_telemetry.clone(),
             auth_context,
             request_route_telemetry,
             auth_env_telemetry,
+            http_diagnostics,
         ));
         let request_telemetry: Arc<dyn RequestTelemetry> = telemetry.clone();
         let sse_telemetry: Arc<dyn SseTelemetry> = telemetry;
@@ -3015,6 +3102,7 @@ impl ModelClientSession {
             auth_context,
             request_route_telemetry,
             auth_env_telemetry,
+            /*http_diagnostics*/ None,
         ));
         let websocket_telemetry: Arc<dyn WebsocketTelemetry> = telemetry;
         websocket_telemetry
@@ -3058,6 +3146,7 @@ impl ModelClientSession {
                 session_telemetry,
                 SamplingOptions {
                     reasoning_effort: effort,
+                    selected_reasoning_effort: None,
                     reasoning_summary: summary,
                     service_tier,
                 },
@@ -3115,6 +3204,7 @@ impl ModelClientSession {
             session_telemetry,
             SamplingOptions {
                 reasoning_effort: effort,
+                selected_reasoning_effort: None,
                 reasoning_summary: summary,
                 service_tier,
             },
@@ -3374,6 +3464,7 @@ impl OpenedModelResponse {
     fn into_raw_stream(self) -> Result<ResponseStream> {
         self.deliver(
             &mut None, /*sampling_turn*/ None, /*settlement*/ None,
+            /*output_started*/ None,
         )
         .map(ResponseStream)
     }
@@ -3383,6 +3474,7 @@ impl OpenedModelResponse {
         attempt: &mut Option<crate::hook_runtime::sampling::SamplingAttempt>,
         sampling_turn: Option<Arc<TurnContext>>,
         settlement: Option<(Arc<crate::session::session::Session>, Arc<TurnContext>)>,
+        mut output_started: Option<Arc<AtomicBool>>,
     ) -> Result<SamplingStream> {
         let mut delivery = ResponseDelivery::new(attempt, settlement, self.wait_for_output)
             .with_api_cost(self.tracking.request.take());
@@ -3390,10 +3482,24 @@ impl OpenedModelResponse {
         let routing_affinity = self.stream.routing_affinity.take();
         let request_id = self.stream.upstream_request_id.take();
         let interrupt = self.stream.interrupt.take();
+        let stream =
+            request_diagnostics::observe_provider(self.stream, self.tracking.diagnostics.take())
+                .inspect(move |event| {
+                    if output_started.is_some()
+                        && let Ok(item) = event
+                        && matches!(
+                            crate::client_common::sampling_output(item),
+                            crate::client_common::SamplingOutput::Accepted
+                        )
+                        && let Some(flag) = output_started.take()
+                    {
+                        flag.store(true, Ordering::Release);
+                    }
+                });
         // A response interceptor can hold even the first token until completion. Measure
         // ordinary turn TTFT on the decoded provider stream, before any such wait.
         let provider_stream = if let Some(turn) = sampling_turn {
-            futures::stream::unfold((self.stream, turn), |(mut stream, turn)| async move {
+            futures::stream::unfold((stream, turn), |(mut stream, turn)| async move {
                 let event = stream.next().await?;
                 if let Ok(event) = &event {
                     crate::turn_timing::record_turn_ttft_metric(&turn, event).await;
@@ -3402,7 +3508,7 @@ impl OpenedModelResponse {
             })
             .boxed()
         } else {
-            self.stream.boxed()
+            stream.boxed()
         };
         // Interceptors can replace events. Only the provider can confirm completion.
         let provider_stream = if let Some(tx) = self.http_completed {
@@ -3734,6 +3840,7 @@ struct WebsocketConnectParams<'a> {
     auth_context: AuthRequestTelemetryContext,
     request_route_telemetry: RequestRouteTelemetry,
     responses_headers: &'a ApiHeaderMap,
+    diagnostics: Option<&'a RequestDiagnostics>,
 }
 
 fn emit_auth_recovery_event(
@@ -3932,6 +4039,7 @@ struct ApiTelemetry {
     auth_context: AuthRequestTelemetryContext,
     request_route_telemetry: RequestRouteTelemetry,
     auth_env_telemetry: AuthEnvTelemetry,
+    http_diagnostics: Option<RequestDiagnostics>,
 }
 
 impl ApiTelemetry {
@@ -3940,12 +4048,14 @@ impl ApiTelemetry {
         auth_context: AuthRequestTelemetryContext,
         request_route_telemetry: RequestRouteTelemetry,
         auth_env_telemetry: AuthEnvTelemetry,
+        http_diagnostics: Option<RequestDiagnostics>,
     ) -> Self {
         Self {
             session_telemetry,
             auth_context,
             request_route_telemetry,
             auth_env_telemetry,
+            http_diagnostics,
         }
     }
 }
@@ -4006,6 +4116,15 @@ impl RequestTelemetry for ApiTelemetry {
             },
             &self.auth_env_telemetry,
         );
+        if let Some(diagnostics) = &self.http_diagnostics {
+            diagnostics.http_attempt(
+                attempt,
+                status,
+                error.is_some(),
+                debug.request_id.as_deref(),
+                duration,
+            );
+        }
     }
 }
 
@@ -4019,6 +4138,9 @@ impl SseTelemetry for ApiTelemetry {
         duration: Duration,
     ) {
         self.session_telemetry.log_sse_event(result, duration);
+        if let Some(diagnostics) = &self.http_diagnostics {
+            diagnostics.on_sse_poll(result, duration);
+        }
     }
 }
 

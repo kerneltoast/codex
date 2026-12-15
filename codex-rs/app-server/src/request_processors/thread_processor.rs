@@ -693,18 +693,48 @@ impl ThreadRequestProcessor {
         client_mcp_extensions: ClientMcpExtensions,
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
         let mut retry = ResumeRetryState::default();
+        let diagnostics = codex_diagnostics::harness::DiagnosticsLog::new(&self.config.codex_home);
+        let connection_id = match &target {
+            ThreadResumeTarget::Client(request_id) => Some(request_id.connection_id.0),
+            ThreadResumeTarget::DaemonRecovery(_) => None,
+        };
+        let started_at = std::time::Instant::now();
+        diagnostics.record(
+            "app_server_thread_resume_requested",
+            serde_json::json!({
+                "thread_id": params.thread_id,
+                "connection_id": connection_id,
+                "daemon_recovery": connection_id.is_none(),
+                "client_name": app_server_client_name,
+                "client_version": app_server_client_version,
+            }),
+        );
         // Keep the resume future off the request handler's stack.
-        while Box::pin(self.thread_resume_inner(
-            &target,
-            &params,
-            app_server_client_name.clone(),
-            app_server_client_version.clone(),
-            client_mcp_extensions.clone(),
-            &mut retry,
-        ))
-        .await?
-        .is_continue()
-        {}
+        loop {
+            let result = Box::pin(self.thread_resume_inner(
+                &target,
+                &params,
+                app_server_client_name.clone(),
+                app_server_client_version.clone(),
+                client_mcp_extensions.clone(),
+                &mut retry,
+            ))
+            .await;
+            match result {
+                Ok(ControlFlow::Continue(())) => {}
+                Ok(ControlFlow::Break(())) => break,
+                Err(error) => {
+                    diagnostics.record("app_server_thread_resume_failed", serde_json::json!({
+                        "thread_id": params.thread_id,
+                        "connection_id": connection_id,
+                        "elapsed_ms": started_at.elapsed().as_millis(),
+                        "error_code": error.code,
+                        "writer_conflict": error.message.contains("already has an active writer"),
+                    }));
+                    return Err(error);
+                }
+            }
+        }
         Ok(None)
     }
 
@@ -4313,6 +4343,10 @@ impl ThreadRequestProcessor {
                     completion
                         .await
                         .map_err(|_| thread_closing_for_resume(&params.thread_id))?;
+                    codex_diagnostics::harness::DiagnosticsLog::new(&self.config.codex_home).record(
+                        "app_server_thread_attached_existing_runtime",
+                        serde_json::json!({"thread_id": params.thread_id, "connection_id": request_id.connection_id.0}),
+                    );
                     return Ok(ControlFlow::Break(()));
                 }
                 RunningThreadResumeResult::NotRunning(stored_thread) => stored_thread,
@@ -4734,6 +4768,10 @@ impl ThreadRequestProcessor {
                 session_configured,
                 ..
             }) => {
+                codex_diagnostics::harness::DiagnosticsLog::new(&self.config.codex_home).record(
+                    "app_server_thread_resumed_runtime",
+                    serde_json::json!({"thread_id": thread_id, "resumed": true}),
+                );
                 let ThreadResumeTarget::Client(request_id) = target else {
                     // Observe lifecycle events without attaching a client subscription.
                     self.thread_watch_manager

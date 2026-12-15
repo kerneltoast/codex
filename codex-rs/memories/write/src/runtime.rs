@@ -349,6 +349,7 @@ impl MemoryStartupContext {
             config.workspace_routing_context(),
             Vec::new(),
         )
+        .with_harness_diagnostics(&config.codex_home)
         .with_pro_reasoning(config);
 
         let mut client_session = model_client.new_session();

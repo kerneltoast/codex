@@ -497,6 +497,35 @@ impl std::fmt::Debug for ResponsesWebsocketConnection {
     }
 }
 
+struct PerRequestWebsocketTelemetry {
+    connection: Option<Arc<dyn WebsocketTelemetry>>,
+    request: Arc<dyn WebsocketTelemetry>,
+}
+
+impl WebsocketTelemetry for PerRequestWebsocketTelemetry {
+    fn on_ws_request(&self, duration: Duration, error: Option<&ApiError>, connection_reused: bool) {
+        if let Some(connection) = &self.connection {
+            connection.on_ws_request(duration, error, connection_reused);
+        }
+        self.request
+            .on_ws_request(duration, error, connection_reused);
+    }
+
+    fn on_ws_receive_failure(&self, duration: Duration) {
+        if let Some(connection) = &self.connection {
+            connection.on_ws_receive_failure(duration);
+        }
+        self.request.on_ws_receive_failure(duration);
+    }
+
+    fn on_ws_text_event(&self, text: &str, kind: Option<&str>, duration: Duration) {
+        if let Some(connection) = &self.connection {
+            connection.on_ws_text_event(text, kind, duration);
+        }
+        self.request.on_ws_text_event(text, kind, duration);
+    }
+}
+
 impl ResponsesWebsocketConnection {
     fn new(
         mut stream: WsStream,
@@ -555,12 +584,16 @@ impl ResponsesWebsocketConnection {
             turn_state,
             on_encoded,
             None,
+            None,
         )
         .await
     }
 
     /// Signal when a create request can reach the socket. A dropped sender
     /// means the socket didn't accept any part of it.
+    ///
+    /// Adds request-scoped receive timing without replacing the connection's
+    /// existing telemetry. This observer is dropped when this response ends.
     #[instrument(
         name = "responses_websocket.stream_request",
         level = "info",
@@ -574,6 +607,7 @@ impl ResponsesWebsocketConnection {
         turn_state: Option<Arc<OnceLock<String>>>,
         on_encoded: impl FnOnce(&bytes::Bytes),
         dispatched: Option<oneshot::Sender<()>>,
+        request_telemetry: Option<Arc<dyn WebsocketTelemetry>>,
     ) -> Result<ResponseStream, ApiError> {
         let (tx_event, rx_event) =
             mpsc::channel::<std::result::Result<ResponseEvent, ApiError>>(1600);
@@ -582,7 +616,13 @@ impl ResponsesWebsocketConnection {
         let idle_timeout = self.idle_timeout;
         let server_reasoning_included = self.server_reasoning_included;
         let server_model = self.server_model.clone();
-        let telemetry = self.telemetry.clone();
+        let telemetry = match request_telemetry {
+            Some(request) => Some(Arc::new(PerRequestWebsocketTelemetry {
+                connection: self.telemetry.clone(),
+                request,
+            }) as Arc<dyn WebsocketTelemetry>),
+            None => self.telemetry.clone(),
+        };
         let request_text = serialize_websocket_request(&request)?;
         let ResponsesWsRequest::ResponseCreate(ws_request) = &request;
         let client_metadata = ws_request.client_metadata.as_ref();

@@ -474,6 +474,20 @@ impl ToolCallRuntime {
                 Ok(output) => Ok(output),
                 Err(ToolDispatchError::Call(error)) => Err(error),
                 Err(ToolDispatchError::Aborted(stop)) => {
+                    codex_diagnostics::harness::DiagnosticsLog::new(&abort_turn.config.codex_home)
+                        .record("tool.dispatch_aborted", serde_json::json!({
+                            "thread_id": abort_session.thread_id.to_string(),
+                            "turn_id": abort_turn.sub_id,
+                            "call_id": call.call_id,
+                            "tool_name": call.tool_name.to_string(),
+                            "stage": match &stop {
+                                ToolAbort::BeforeDispatch => "before_dispatch",
+                                ToolAbort::User(_) => "interrupted",
+                            },
+                            "elapsed_ms": started.elapsed().as_millis(),
+                            "cancellation_requested": cancellation_token.is_cancelled(),
+                            "work_budget_exhausted": abort_session.work_budget().is_exhausted(),
+                        }));
                     if call_state.terminal_outcome.set(ToolCallOutcome::Aborted).is_ok() {
                         notify_tool_aborted(
                             &abort_session,

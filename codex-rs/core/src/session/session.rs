@@ -2143,6 +2143,7 @@ impl Session {
                     .get::<crate::client::QuoteGuardianReplies>()
                     .is_some(),
             )
+            .with_harness_diagnostics(&config.codex_home)
             .with_pro_reasoning(&config)
             .with_budget_policy(budget_policy.clone())
             .with_executed_tool_calls(executed_tool_calls.clone())
