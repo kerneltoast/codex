@@ -320,6 +320,12 @@ fn remote_control_server_request_error(
     err.get_ref()?.downcast_ref()
 }
 
+pub(super) fn remote_control_http_status(err: &io::Error) -> Option<u16> {
+    remote_control_server_request_error(err)?
+        .status
+        .map(|status| status.as_u16())
+}
+
 pub(super) fn remote_control_retry_at(err: &io::Error) -> Option<OffsetDateTime> {
     let request_error = remote_control_server_request_error(err)?;
     if !request_error.is_transient(err.kind()) {

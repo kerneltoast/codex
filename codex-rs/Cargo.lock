@@ -2459,6 +2459,7 @@ dependencies = [
  "codex-app-server-remote-client",
  "codex-config",
  "codex-core",
+ "codex-diagnostics",
  "codex-features",
  "codex-http-client",
  "codex-login",

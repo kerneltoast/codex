@@ -132,16 +132,32 @@ impl RemoteControlSession {
         let client_name = client_name.map(str::to_owned);
         let enrollment = fallback_enrollment.cloned();
         let desired = self.desired_state_tx.as_ref().clone();
+        let managed_daemon = self
+            .runtime
+            .as_ref()
+            .is_some_and(|runtime| runtime.managed_daemon);
         commit(&self.auth_manager, &self.persistence, async move {
-            let updated = state_db
-                .set_remote_control_enabled(
-                    &target.websocket_url,
-                    &account_id,
-                    client_name.as_deref(),
-                    enabled,
-                )
-                .await
-                .map_err(io::Error::other)?;
+            let updated = if managed_daemon {
+                state_db
+                    .set_remote_control_preference(
+                        &target.websocket_url,
+                        &account_id,
+                        client_name.as_deref(),
+                        enabled,
+                    )
+                    .await
+                    .map_err(io::Error::other)?
+            } else {
+                state_db
+                    .set_remote_control_enabled(
+                        &target.websocket_url,
+                        &account_id,
+                        client_name.as_deref(),
+                        enabled,
+                    )
+                    .await
+                    .map_err(io::Error::other)?
+            };
             if updated == 0
                 && let Some(enrollment) = enrollment
             {

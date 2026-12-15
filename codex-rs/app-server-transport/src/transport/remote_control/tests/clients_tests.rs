@@ -33,6 +33,7 @@ fn client_management_handle(
         current_enrollment: Arc::new(RemoteControlEnrollmentState::new(/*enrollment*/ None)),
         pairing_persistence_key: watch::channel(None).0,
         pairing_persistence_key_required: false,
+        runtime: None,
         auth_manager: auth::RemoteControlAuth::capture(auth_manager, /*runtime_auth*/ None).0,
     }
 }

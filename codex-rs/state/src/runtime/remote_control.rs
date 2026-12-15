@@ -1,6 +1,8 @@
 use super::*;
 use crate::sqlite::SqliteWriteQueryExt;
 
+mod preferences;
+
 const REMOTE_CONTROL_APP_SERVER_CLIENT_NAME_NONE: &str = "";
 
 /// Persisted remote-control server enrollment, including the lookup key.

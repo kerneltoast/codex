@@ -46,6 +46,7 @@ pub(crate) struct ClientTracker {
     pub(super) auth: Option<crate::ConnectionAuth>,
     /// Whether the host has retried since it last had no live controllers.
     pub(super) retried_with_controller: bool,
+    pub(super) diagnostics: Option<codex_diagnostics::harness::DiagnosticsLog>,
     clients: HashMap<(ClientId, StreamId), ClientState>,
     legacy_stream_ids: HashMap<ClientId, StreamId>,
     join_set: JoinSet<(ConnectionId, (ClientId, StreamId))>,
@@ -90,6 +91,7 @@ impl ClientTracker {
         Self {
             auth: None,
             retried_with_controller: false,
+            diagnostics: None,
             clients: HashMap::new(),
             legacy_stream_ids: HashMap::new(),
             join_set: JoinSet::new(),
@@ -197,6 +199,7 @@ impl ClientTracker {
                         return Ok(());
                     };
                     let connection_id = client.connection_id;
+                    self.record_request(connection_id, &message);
                     self.send_transport_event(TransportEvent::IncomingMessage {
                         connection_id,
                         message,
@@ -222,6 +225,17 @@ impl ClientTracker {
                     disconnect_sender: Some(disconnect_token.clone()),
                 })
                 .await?;
+                if let Some(diagnostics) = &self.diagnostics {
+                    diagnostics.record(
+                        "remote_control_client_opened",
+                        serde_json::json!({
+                            "connection_id": connection_id.0,
+                            "client_id": client_id,
+                            "stream_id": stream_id,
+                            "legacy_stream": is_legacy_stream_id,
+                        }),
+                    );
+                }
 
                 let (status_tx, status_rx) = watch::channel(PongStatus::Active);
                 self.join_set.spawn(Self::run_client_outbound(
@@ -296,6 +310,43 @@ impl ClientTracker {
             }
             ClientEvent::ClientClosed => self.close_client(&client_key).await,
         }
+    }
+
+    fn record_request(&self, connection_id: ConnectionId, message: &JSONRPCMessage) {
+        let Some(diagnostics) = &self.diagnostics else {
+            return;
+        };
+        let JSONRPCMessage::Request(request) = message else {
+            return;
+        };
+        if !matches!(
+            request.method.as_str(),
+            "thread/resume"
+                | "turn/start"
+                | "turn/steer"
+                | "turn/interrupt"
+                | "remoteControl/enable"
+                | "remoteControl/disable"
+        ) {
+            return;
+        }
+        // Record only routing metadata. User input, credentials and arbitrary
+        // RPC parameters must never enter the durable diagnostic log.
+        let thread_id = request
+            .params
+            .as_ref()
+            .and_then(|params| params.get("threadId"))
+            .and_then(serde_json::Value::as_str)
+            .and_then(|thread_id| uuid::Uuid::parse_str(thread_id).ok());
+        diagnostics.record(
+            "remote_control_request_received",
+            serde_json::json!({
+                "connection_id": connection_id.0,
+                "method": request.method,
+                "request_id": request.id,
+                "thread_id": thread_id,
+            }),
+        );
     }
 
     async fn run_client_outbound(
@@ -381,6 +432,17 @@ impl ClientTracker {
 
     fn remove_client(&mut self, client_key: &(ClientId, StreamId)) -> Option<ClientState> {
         let client = self.clients.remove(client_key)?;
+        if let Some(diagnostics) = &self.diagnostics {
+            diagnostics.record(
+                "remote_control_client_closed",
+                serde_json::json!({
+                    "connection_id": client.connection_id.0,
+                    "client_id": client_key.0,
+                    "stream_id": client_key.1,
+                    "idle_duration_ms": client.last_activity_at.elapsed().as_millis(),
+                }),
+            );
+        }
         if self
             .legacy_stream_ids
             .get(&client_key.0)
@@ -400,6 +462,25 @@ impl ClientTracker {
         };
 
         let event_name = transport_event_name(&event);
+        let connection_id = match &event {
+            TransportEvent::ConnectionOpened { connection_id, .. }
+            | TransportEvent::IncomingMessage { connection_id, .. }
+            | TransportEvent::ConnectionClosed { connection_id } => Some(connection_id.0),
+            TransportEvent::DaemonShutdown => None,
+        };
+        let record_failure = |reason| {
+            if let Some(diagnostics) = &self.diagnostics {
+                diagnostics.record(
+                    "remote_control_dispatch_failed",
+                    serde_json::json!({
+                        "connection_id": connection_id,
+                        "transport_event": event_name,
+                        "reason": reason,
+                        "timeout_ms": REMOTE_CONTROL_TRANSPORT_EVENT_SEND_TIMEOUT.as_millis(),
+                    }),
+                );
+            }
+        };
         match timeout(
             REMOTE_CONTROL_TRANSPORT_EVENT_SEND_TIMEOUT,
             self.transport_event_tx.send(event),
@@ -408,6 +489,7 @@ impl ClientTracker {
         {
             Ok(Ok(())) => Ok(()),
             Ok(Err(_)) => {
+                record_failure("receiver_closed");
                 warn!(
                     transport_event = event_name,
                     "remote control transport event receiver dropped"
@@ -415,6 +497,7 @@ impl ClientTracker {
                 Err(Stopped)
             }
             Err(_) => {
+                record_failure("queue_timeout");
                 warn!(
                     transport_event = event_name,
                     timeout = ?REMOTE_CONTROL_TRANSPORT_EVENT_SEND_TIMEOUT,

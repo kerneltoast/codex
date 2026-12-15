@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::LazyLock;
 
 use crate::telemetry::DbKind;
 use sqlx::AssertSqlSafe;
@@ -9,7 +10,10 @@ use sqlx::migrate::Migration;
 use sqlx::migrate::Migrator;
 use sqlx_sqlite::SqliteConnection;
 
-pub(crate) static STATE_MIGRATOR: Migrator = sqlx_macros::migrate!("./migrations");
+mod preferences;
+
+pub(crate) static STATE_MIGRATOR: LazyLock<Migrator> =
+    LazyLock::new(|| preferences::include_in(sqlx_macros::migrate!("./migrations")));
 pub(crate) static LOGS_MIGRATOR: Migrator = sqlx_macros::migrate!("./logs_migrations");
 pub(crate) static GOALS_MIGRATOR: Migrator = sqlx_macros::migrate!("./goals_migrations");
 pub(crate) static MEMORIES_MIGRATOR: Migrator = sqlx_macros::migrate!("./memory_migrations");
@@ -81,6 +85,10 @@ pub(crate) async fn run_migrations(
         .into_iter()
         .map(|row| (row.version, row.checksum))
         .collect();
+
+    if matches!(kind, DbKind::State) {
+        preferences::reconcile(conn, migrator, &mut applied).await?;
+    }
 
     // Some state databases recorded the recency migration as 38 before it
     // moved to 39. Keep its original checksum and let SQLx apply the real 38.

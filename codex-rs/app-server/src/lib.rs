@@ -945,6 +945,8 @@ pub async fn run_main_with_transport_options(
             remote_control_url: config.chatgpt_base_url.clone(),
             installation_id: installation_id.clone(),
             policy: remote_control_policy,
+            codex_home: Some(config.codex_home.to_path_buf()),
+            managed_daemon,
         },
         state_db.clone(),
         auth_manager.clone(),

@@ -4,7 +4,6 @@ use super::RemoteControlPairingPersistenceKey;
 use super::auth::RemoteControlAuth;
 use super::auth::RemoteControlRecovery;
 use super::desired_state::RemoteControlDesiredState;
-use super::desired_state::desired_state_from_persisted_enrollment;
 use super::persistence::RemoteControlPersistence;
 use super::protocol::ClientEnvelope;
 use super::protocol::ClientEvent;
@@ -67,6 +66,11 @@ use super::RemoteControlEnrollmentState;
 use tracing::error;
 use tracing::info;
 use tracing::warn;
+
+mod lifecycle;
+
+use lifecycle::RemoteControlPeerClose;
+use lifecycle::connection_worker_result_fields;
 
 pub(super) const REMOTE_CONTROL_PROTOCOL_VERSION: &str = "3";
 pub(super) const REMOTE_CONTROL_INSTALLATION_ID_HEADER: &str = "x-codex-installation-id";
@@ -280,6 +284,9 @@ pub(super) struct RemoteControlWebsocket {
     desired_state_tx: Arc<watch::Sender<RemoteControlDesiredState>>,
     desired_state_rx: watch::Receiver<RemoteControlDesiredState>,
     persistence: RemoteControlPersistence,
+    runtime: Option<super::ownership::RemoteControlRuntime>,
+    owner: Option<Arc<super::ownership::ManagedOwner>>,
+    owner_conflict_reported: bool,
 }
 
 pub(super) struct RemoteControlWebsocketConfig {
@@ -326,11 +333,25 @@ pub(super) struct RemoteControlChannels {
 #[derive(Clone)]
 pub(super) struct RemoteControlStatusPublisher {
     tx: watch::Sender<RemoteControlStatusChangedNotification>,
+    diagnostics: Option<codex_diagnostics::harness::DiagnosticsLog>,
+    connection_attempt_id: Option<String>,
 }
 
 impl RemoteControlStatusPublisher {
     pub(super) fn new(tx: watch::Sender<RemoteControlStatusChangedNotification>) -> Self {
-        Self { tx }
+        Self {
+            tx,
+            diagnostics: None,
+            connection_attempt_id: None,
+        }
+    }
+
+    pub(super) fn with_runtime(
+        mut self,
+        runtime: Option<&super::ownership::RemoteControlRuntime>,
+    ) -> Self {
+        self.diagnostics = runtime.map(|runtime| runtime.diagnostics.clone());
+        self
     }
 
     fn status(&self) -> RemoteControlStatusChangedNotification {
@@ -351,6 +372,15 @@ impl RemoteControlStatusPublisher {
             true
         });
         if let Some((previous_status, next_status)) = status_change {
+            self.record(
+                "remote_control_status_changed",
+                serde_json::json!({
+                    "previous_status": previous_status.status,
+                    "next_status": next_status.status,
+                    "previous_environment_id": previous_status.environment_id,
+                    "next_environment_id": next_status.environment_id,
+                }),
+            );
             info!(
                 previous_status = ?previous_status.status,
                 next_status = ?next_status.status,
@@ -384,6 +414,13 @@ impl RemoteControlStatusPublisher {
             true
         });
         if let Some((previous_status, next_status)) = status_change {
+            self.record(
+                "remote_control_environment_changed",
+                serde_json::json!({
+                    "previous_environment_id": previous_status.environment_id,
+                    "next_environment_id": next_status.environment_id,
+                }),
+            );
             info!(
                 status = ?next_status.status,
                 previous_environment_id = ?previous_status.environment_id,
@@ -417,11 +454,12 @@ impl RemoteControlWebsocket {
     ) -> Self {
         let shutdown_token = shutdown_token.child_token();
         let (server_event_tx, server_event_rx) = mpsc::channel(super::CHANNEL_CAPACITY);
-        let client_tracker = ClientTracker::new(
+        let mut client_tracker = ClientTracker::new(
             server_event_tx,
             channels.transport_event_tx,
             &shutdown_token,
         );
+        client_tracker.diagnostics = channels.status_publisher.diagnostics.clone();
         let (outbound_buffer, used_rx) = BoundedOutboundBuffer::new();
         let auth_recovery = auth_manager.unauthorized_recovery();
         let auth_change_rx = auth_manager.auth_change_receiver();
@@ -454,7 +492,20 @@ impl RemoteControlWebsocket {
             desired_state_tx,
             desired_state_rx,
             persistence: channels.persistence,
+            runtime: None,
+            owner: None,
+            owner_conflict_reported: false,
         }
+    }
+
+    pub(super) fn set_runtime(&mut self, runtime: Option<super::ownership::RemoteControlRuntime>) {
+        self.runtime = runtime;
+    }
+
+    fn managed_daemon(&self) -> bool {
+        self.runtime
+            .as_ref()
+            .is_some_and(|runtime| runtime.managed_daemon)
     }
 
     #[expect(
@@ -523,6 +574,7 @@ impl RemoteControlWebsocket {
             let websocket_connection = match connect_outcome {
                 ConnectOutcome::Connected(websocket_connection) => *websocket_connection,
                 ConnectOutcome::Disabled => {
+                    self.owner = None;
                     self.status_publisher
                         .publish_status(RemoteControlConnectionStatus::Disabled);
                     continue;
@@ -533,6 +585,9 @@ impl RemoteControlWebsocket {
             let connection_end_reason = self
                 .run_connection(websocket_connection, shutdown_token)
                 .await;
+            if !self.desired_state_rx.borrow().is_enabled() {
+                self.owner = None;
+            }
             let status = self.status_publisher.status();
             info!(
                 remote_control_url = %self.remote_control_url,
@@ -562,6 +617,7 @@ impl RemoteControlWebsocket {
                             break;
                         }
                         if !self.desired_state_rx.borrow().is_enabled() {
+                            self.owner = None;
                             self.status_publisher
                                 .publish_status(RemoteControlConnectionStatus::Disabled);
                         }
@@ -571,7 +627,17 @@ impl RemoteControlWebsocket {
             }
         }
 
+        // The relay socket and its workers are gone. Release transport ownership
+        // before client-close delivery, which may wait on app-server backpressure.
+        self.owner = None;
         self.client_tracker.lock().await.shutdown().await;
+        self.status_publisher.record(
+            "remote_control_loop_stopped",
+            serde_json::json!({
+                "shutdown_requested": self.shutdown_token.is_cancelled(),
+                "auth_owner_current": self.auth_manager.owner.is_current(),
+            }),
+        );
         info!(
             remote_control_url = %self.remote_control_url,
             installation_id = %self.installation_id,
@@ -646,16 +712,17 @@ impl RemoteControlWebsocket {
                     Ok(permit) => permit,
                     Err(_) => return false,
                 };
-            let enrollment = state_db
-                .get_remote_control_enrollment(
-                    &remote_control_target.websocket_url,
-                    &auth.account_id,
-                    app_server_client_name,
-                )
-                .await;
+            let desired_state = super::ownership::persisted_desired_state(
+                &state_db,
+                &remote_control_target.websocket_url,
+                &auth.account_id,
+                app_server_client_name,
+                self.managed_daemon(),
+            )
+            .await;
             drop(_persistence);
-            let enrollment = match enrollment {
-                Ok(enrollment) => enrollment,
+            let desired_state = match desired_state {
+                Ok(desired_state) => desired_state,
                 Err(err) => {
                     warn!(
                         error = %err,
@@ -667,7 +734,6 @@ impl RemoteControlWebsocket {
                     continue;
                 }
             };
-            let desired_state = desired_state_from_persisted_enrollment(enrollment);
             self.transition_unknown_to(desired_state);
             return true;
         }
@@ -735,8 +801,16 @@ impl RemoteControlWebsocket {
         };
 
         loop {
+            if let Err(outcome) = self.wait_for_owner(shutdown_token).await {
+                return outcome;
+            }
             let subscribe_cursor = self.state.lock().await.subscribe_cursor.clone();
             let enrollment = self.current_enrollment.snapshot();
+            self.record_connect_started(
+                app_server_client_name,
+                enrollment.as_ref(),
+                subscribe_cursor.is_some(),
+            );
             info!(
                 websocket_url = %remote_control_target.websocket_url,
                 installation_id = %self.installation_id,
@@ -794,6 +868,12 @@ impl RemoteControlWebsocket {
                     self.status_publisher
                         .publish_status(RemoteControlConnectionStatus::Connected);
                     let enrollment = self.current_enrollment.snapshot();
+                    self.status_publisher.record("remote_control_connected", serde_json::json!({
+                        "attempt": self.reconnect_attempt.saturating_add(1),
+                        "server_id": enrollment.as_ref().map(|enrollment| &enrollment.server_id),
+                        "managed_daemon": self.managed_daemon(),
+                        "subscribe_cursor_present": subscribe_cursor.is_some(),
+                    }));
                     info!(
                         websocket_url = %remote_control_target.websocket_url,
                         installation_id = %self.installation_id,
@@ -822,6 +902,7 @@ impl RemoteControlWebsocket {
                         }
                     }
                     let server_retry_delay = remote_control_retry_delay(&err);
+                    self.record_connect_failed(&err, server_retry_delay);
                     let reconnect_delay = if err.kind() == ErrorKind::WouldBlock {
                         server_retry_delay
                             .map_or(REMOTE_CONTROL_ACCOUNT_ID_RETRY_INTERVAL, |delay| {
@@ -895,6 +976,7 @@ impl RemoteControlWebsocket {
             websocket_writer,
             REMOTE_CONTROL_WEBSOCKET_PING_INTERVAL,
             shutdown_token.clone(),
+            self.status_publisher.clone(),
         ));
         join_set.spawn(Self::run_websocket_reader(
             self.client_tracker.clone(),
@@ -902,6 +984,7 @@ impl RemoteControlWebsocket {
             websocket_reader,
             REMOTE_CONTROL_WEBSOCKET_PONG_TIMEOUT,
             shutdown_token.clone(),
+            self.status_publisher.clone(),
         ));
 
         let mut desired_state_rx = self.desired_state_rx.clone();
@@ -923,6 +1006,7 @@ impl RemoteControlWebsocket {
         if connected_at.elapsed() >= REMOTE_CONTROL_RECONNECT_BACKOFF_RESET_AFTER {
             self.reconnect_attempt = 0;
         }
+        self.record_connection_end(connection_end_reason, connected_at);
         shutdown_token.cancel();
 
         Self::join_connection_workers(&mut join_set, REMOTE_CONTROL_CONNECTION_SHUTDOWN_TIMEOUT)
@@ -964,6 +1048,7 @@ impl RemoteControlWebsocket {
         >,
         ping_interval: std::time::Duration,
         shutdown_token: CancellationToken,
+        status_publisher: RemoteControlStatusPublisher,
     ) {
         let result = Self::run_server_writer_inner(
             state,
@@ -974,6 +1059,10 @@ impl RemoteControlWebsocket {
             shutdown_token,
         )
         .await;
+        status_publisher.record(
+            "remote_control_writer_stopped",
+            connection_worker_result_fields(&result),
+        );
         if let Err(err) = result {
             warn!("remote control websocket writer disconnected, err: {err}");
         } else {
@@ -1165,6 +1254,7 @@ impl RemoteControlWebsocket {
         websocket_reader: SplitStream<codex_websocket_client::WebSocketConnection>,
         pong_timeout: std::time::Duration,
         shutdown_token: CancellationToken,
+        status_publisher: RemoteControlStatusPublisher,
     ) {
         let result = Self::run_websocket_reader_inner(
             client_tracker,
@@ -1174,6 +1264,10 @@ impl RemoteControlWebsocket {
             shutdown_token,
         )
         .await;
+        status_publisher.record(
+            "remote_control_reader_stopped",
+            connection_worker_result_fields(&result),
+        );
         if let Err(err) = result {
             warn!("remote control websocket reader disconnected, err: {err}");
         } else {
@@ -1285,10 +1379,12 @@ impl RemoteControlWebsocket {
                     warn!("dropping unsupported binary remote-control websocket message");
                     continue;
                 }
-                Ok(tungstenite::Message::Close(_)) => {
+                Ok(tungstenite::Message::Close(frame)) => {
                     return Err(io::Error::new(
                         ErrorKind::ConnectionAborted,
-                        "websocket disconnected",
+                        RemoteControlPeerClose {
+                            code: frame.map(|frame| u16::from(frame.code)),
+                        },
                     ));
                 }
                 Err(err) => {
@@ -1526,6 +1622,9 @@ pub(super) async fn connect_remote_control_websocket(
             if let Some(denied) = codex_websocket_client::network_policy_denial(&err) {
                 return Err(io::Error::new(ErrorKind::PermissionDenied, denied));
             }
+            if let tungstenite::Error::Http(response) = &err {
+                status_publisher.record_rejection(response, &enrollment.server_id);
+            }
             match &err {
                 tungstenite::Error::Http(response)
                     if websocket_response_reports_missing_remote_app_server(response) =>
@@ -1567,6 +1666,17 @@ pub(super) async fn connect_remote_control_websocket(
                         response_body = %response_body,
                         "remote control websocket returned unrecognized HTTP 404; preserving enrollment before retry"
                     );
+                }
+                tungstenite::Error::Http(response) if response.status().as_u16() == 409 => {
+                    // Another process may still hold a relay opened by an older build.
+                    // Preserve the enrollment: replacing it hides the ownership conflict
+                    // and can invalidate the phone's selected host on each retry.
+                    return Err(RemoteControlServerRequestError::io_error(
+                        "another app server owns this remote-control enrollment (HTTP 409); retrying the existing enrollment after the owner disconnects".to_owned(),
+                        Some(response.status()),
+                        None,
+                        /*timed_out*/ false,
+                    ));
                 }
                 tungstenite::Error::Http(response)
                     if matches!(response.status().as_u16(), 429 | 503) =>

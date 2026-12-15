@@ -49,6 +49,8 @@ async fn assert_overload_retry_after(status: &str, reject_enrollment: bool) {
     auth_manager.reload().await;
     let (remote_task, remote_handle) = start_remote_control(
         RemoteControlStartConfig {
+            codex_home: None,
+            managed_daemon: false,
             runtime_auth: None,
             remote_control_url: remote_control_url_for_listener(&listener),
             installation_id: TEST_INSTALLATION_ID.to_string(),
@@ -213,6 +215,8 @@ async fn reconnect_backoff_covers_refresh_and_resets_after_healthy_connection() 
     let shutdown_token = CancellationToken::new();
     let (remote_task, remote_handle) = start_remote_control(
         RemoteControlStartConfig {
+            codex_home: None,
+            managed_daemon: false,
             runtime_auth: None,
             remote_control_url: remote_control_url_for_listener(&listener),
             installation_id: TEST_INSTALLATION_ID.to_string(),

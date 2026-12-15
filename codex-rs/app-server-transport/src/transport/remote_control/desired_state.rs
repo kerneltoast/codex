@@ -69,15 +69,16 @@ impl RemoteControlSession {
         let app_server_client_name = self.pairing_persistence_key(app_server_client_name)?;
         let _persistence =
             super::persistence::read_lock(&self.auth_manager, &self.persistence).await?;
-        let enrollment = state_db
-            .get_remote_control_enrollment(
-                &remote_control_target.websocket_url,
-                &auth.account_id,
-                app_server_client_name.as_deref(),
-            )
-            .await
-            .map_err(io::Error::other)?;
-        let desired_state = desired_state_from_persisted_enrollment(enrollment);
+        let desired_state = super::ownership::persisted_desired_state(
+            state_db,
+            &remote_control_target.websocket_url,
+            &auth.account_id,
+            app_server_client_name.as_deref(),
+            self.runtime
+                .as_ref()
+                .is_some_and(|runtime| runtime.managed_daemon),
+        )
+        .await?;
         self.desired_state_tx.send_if_modified(|state| {
             if !matches!(*state, RemoteControlDesiredState::Unknown) {
                 return false;
@@ -99,6 +100,7 @@ impl RemoteControlSession {
             .acquire()
             .await
             .unwrap_or_else(|_| unreachable!());
+        let _owner = self.acquire_managed_owner().await?;
         let state_db = self
             .state_db
             .as_deref()
@@ -149,6 +151,7 @@ impl RemoteControlSession {
             io::Error::new(kind, err)
         })?;
         RemoteControlStatusPublisher::new(self.status_tx.as_ref().clone())
+            .with_runtime(self.runtime.as_ref())
             .publish_environment_id(Some(enrollment.environment_id));
         Ok(self.status())
     }

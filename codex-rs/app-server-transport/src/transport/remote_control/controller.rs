@@ -31,6 +31,7 @@ pub(super) struct RemoteControl {
     requires_client_name: bool,
     status: watch::Sender<RemoteControlStatusChangedNotification>,
     session_changed: watch::Sender<()>,
+    runtime: Option<ownership::RemoteControlRuntime>,
 }
 
 impl RemoteControl {
@@ -73,12 +74,17 @@ impl RemoteControl {
         auth_manager: RemoteControlAuth,
         desired: RemoteControlDesiredState,
     ) -> Arc<RemoteControlSession> {
+        // A replacement login must wait for the old relay's OS lock, rather than
+        // borrowing that retired session's lease while its socket is closing.
+        let runtime = self.runtime.as_ref().map(|runtime| {
+            ownership::RemoteControlRuntime::new(&runtime.codex_home, runtime.managed_daemon)
+        });
         let shutdown = self.shutdown.child_token();
         let (desired_state_tx, _) = watch::channel(desired);
         let desired_state_tx = Arc::new(desired_state_tx);
         let current_enrollment =
             Arc::new(RemoteControlEnrollmentState::new(/*enrollment*/ None));
-        let server_name = gethostname().to_string_lossy().trim().to_string();
+        let server_name = ownership::server_name();
         let (status_tx, _) = watch::channel(RemoteControlStatusChangedNotification {
             status: if desired.is_enabled() {
                 RemoteControlConnectionStatus::Connecting
@@ -102,8 +108,9 @@ impl RemoteControl {
             pairing_persistence_key: self.client_name.clone(),
             pairing_persistence_key_required: self.requires_client_name,
             auth_manager: auth_manager.clone(),
+            runtime: runtime.clone(),
         });
-        let websocket = RemoteControlWebsocket::new(
+        let mut websocket = RemoteControlWebsocket::new(
             websocket::RemoteControlWebsocketConfig {
                 remote_control_url: self.config.remote_control_url.clone(),
                 installation_id: self.config.installation_id.clone(),
@@ -114,7 +121,8 @@ impl RemoteControl {
             auth_manager,
             RemoteControlChannels {
                 transport_event_tx: self.transport_event_tx.clone(),
-                status_publisher: RemoteControlStatusPublisher::new(status_tx),
+                status_publisher: RemoteControlStatusPublisher::new(status_tx)
+                    .with_runtime(runtime.as_ref()),
                 current_enrollment,
                 pairing_persistence_key: self.client_name.clone(),
                 persistence: self.persistence.clone(),
@@ -122,6 +130,7 @@ impl RemoteControl {
             shutdown.clone(),
             desired_state_tx,
         );
+        websocket.set_runtime(runtime);
         let client_name_rx = if self.requires_client_name {
             let (tx, rx) = oneshot::channel();
             let mut names = self.client_name.subscribe();
@@ -272,6 +281,30 @@ pub async fn start_remote_control(
     app_server_client_name_rx: Option<oneshot::Receiver<String>>,
     startup_mode: RemoteControlStartupMode,
 ) -> io::Result<(JoinHandle<()>, RemoteControlHandle)> {
+    if config.managed_daemon && config.codex_home.is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "managed remote control requires its Codex home",
+        ));
+    }
+    let managed_daemon = config.managed_daemon;
+    let runtime = config
+        .codex_home
+        .as_deref()
+        .map(|home| ownership::RemoteControlRuntime::new(home, managed_daemon));
+    if let Some(runtime) = &runtime {
+        runtime.diagnostics.record(
+            "remote_control_runtime_started",
+            serde_json::json!({
+                "installation_id": config.installation_id,
+                "managed_daemon": managed_daemon,
+                "startup_mode": format!("{startup_mode:?}"),
+                "policy": format!("{:?}", config.policy),
+                "codex_home": runtime.codex_home,
+                "shared_installation_identity": true,
+            }),
+        );
+    }
     let startup =
         if config.policy == RemoteControlPolicy::DisabledByRequirements || state_db.is_none() {
             RemoteControlDesiredState::Disabled
@@ -289,7 +322,7 @@ pub async fn start_remote_control(
         };
     let (status, _) = watch::channel(RemoteControlStatusChangedNotification {
         status: RemoteControlConnectionStatus::Disabled,
-        server_name: gethostname().to_string_lossy().trim().to_string(),
+        server_name: ownership::server_name(),
         installation_id: config.installation_id.clone(),
         environment_id: None,
     });
@@ -307,6 +340,7 @@ pub async fn start_remote_control(
         requires_client_name: app_server_client_name_rx.is_some(),
         status,
         session_changed: watch::channel(()).0,
+        runtime,
     });
     inner.session();
     if let Some(rx) = app_server_client_name_rx {

@@ -8,6 +8,7 @@ pub use controller::start_remote_control;
 mod desired_state;
 mod enroll;
 mod host_device;
+mod ownership;
 mod protocol;
 mod segment;
 mod server_api;
@@ -47,12 +48,12 @@ use codex_features::RuntimeAuthMode;
 use codex_login::AuthManager;
 use codex_runtime_agent_instance::RuntimeAuthSlot;
 use codex_state::StateRuntime;
-use gethostname::gethostname;
 use std::error::Error;
 use std::fmt;
 use std::io;
 use std::ops::Deref;
 use std::ops::DerefMut;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use tokio::sync::Semaphore;
@@ -70,6 +71,10 @@ pub struct RemoteControlStartConfig {
     pub remote_control_url: String,
     pub installation_id: String,
     pub policy: RemoteControlPolicy,
+    /// The local diagnostic and ownership scope. Tests without a runtime may omit it.
+    pub codex_home: Option<PathBuf>,
+    /// Enables CLI ownership diagnostics without changing Desktop's enrollment identity
+    pub managed_daemon: bool,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -120,6 +125,7 @@ struct RemoteControlSession {
     pairing_persistence_key: RemoteControlPairingPersistenceKey,
     pairing_persistence_key_required: bool,
     auth_manager: auth::RemoteControlAuth,
+    runtime: Option<ownership::RemoteControlRuntime>,
 }
 
 // Pairing and websocket connect share one selected server so they cannot enroll or replace
@@ -442,6 +448,7 @@ impl RemoteControlSession {
         if !self.desired_state_tx.borrow().is_enabled() {
             return Err(Self::pairing_disabled_error());
         }
+        let _owner = self.acquire_managed_owner().await?;
         let mut current_enrollment = self.current_enrollment.lock_for_request().await?;
         let mut auth = load_remote_control_auth(&self.auth_manager)
             .await
@@ -690,6 +697,7 @@ impl RemoteControlSession {
         if !self.desired_state_tx.borrow().is_enabled() {
             return Err(Self::pairing_disabled_error());
         }
+        let _owner = self.acquire_managed_owner().await?;
         let mut current_enrollment = self.current_enrollment.lock_for_request().await?;
         let mut auth = load_remote_control_auth(&self.auth_manager)
             .await
@@ -835,6 +843,20 @@ impl RemoteControlSession {
             true
         });
         if let Some((previous_status, next_status)) = status_change {
+            if let Some(runtime) = &self.runtime {
+                runtime.diagnostics.record(
+                    "remote_control_desired_status_changed",
+                    serde_json::json!({
+                        "installation_id": next_status.installation_id,
+                        "server_name": next_status.server_name,
+                        "managed_daemon": runtime.managed_daemon,
+                        "previous_status": previous_status.status,
+                        "next_status": next_status.status,
+                        "previous_environment_id": previous_status.environment_id,
+                        "next_environment_id": next_status.environment_id,
+                    }),
+                );
+            }
             info!(
                 previous_status = ?previous_status.status,
                 next_status = ?next_status.status,

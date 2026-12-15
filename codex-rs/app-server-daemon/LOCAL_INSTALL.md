@@ -76,3 +76,33 @@ root while preserving the original CLI package and selection.
 The daemon does not watch arbitrary executable files for replacement. If another
 tool changes the selected executable, use an explicit restart to load it. A
 normal start reuses the existing runtime and its active work.
+
+## Inheriting Desktop enrollment
+
+ChatGPT Desktop establishes remote enrollment for the Codex home. The managed CLI
+preserves the original per-home installation ID, host name, server ID, and environment
+ID. There is no separate CLI host to enroll or select on the phone. Existing
+named Desktop enrollment records remain intact.
+
+The daemon can reuse a shared enrollment whose `remote_control_enabled` is `NULL`
+when its saved daemon setting enables remote control. This preserves the existing
+Desktop enrollment. Durable CLI preferences can also be stored
+before enrollment exists, using the original shared lookup key. The removed
+`codex-managed-daemon-v1` scope is not selected or copied over the inherited host.
+
+Updated managed processes hold an OS lock under
+`CODEX_HOME/app-server-control/remote-control-<installation-id>.lock` while enabled,
+including reconnects and enrollment or pairing operations. A second updated CLI
+relay waits; its enrollment RPCs return an ownership error before contacting the
+backend. Disable, shutdown, or loss of the authenticated session releases the lock
+after active transport operations stop. The file remains present; file existence
+alone does not indicate a running owner.
+
+Older Desktop helpers do not use this local lock. It coordinates updated CLI
+processes and cannot prevent every conflict with a legacy relay. HTTP 409 from the
+backend is recorded as an ownership conflict and retried without replacing the
+inherited server or environment. No Desktop process is stopped by this mechanism.
+
+This coordination does not alter thread writer locks or change an already
+running older helper. A thread owned by a separate embedded server still belongs
+to that server. `--no-daemon` deliberately starts such an embedded runtime.
