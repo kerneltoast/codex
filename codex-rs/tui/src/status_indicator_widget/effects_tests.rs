@@ -48,14 +48,7 @@ fn hook_status_reflows_at_the_prepared_frame() {
                 ..Default::default()
             };
             row.prepare_frame(start);
-            row.update_header(
-                StatusHeader::from_summary(
-                    /*item_id*/ None,
-                    /*part*/ 0,
-                    "Checking dependencies",
-                )
-                .unwrap(),
-            );
+            row.update_header(StatusHeader::reasoning("Checking dependencies".to_owned()));
             row.prepare_frame(start);
             let width = 30;
             let frames = [(99, 1), (100, 2), (1000, 2)].map(|(ms, expected_height)| {

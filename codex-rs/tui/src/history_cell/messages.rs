@@ -1,5 +1,5 @@
 //! User, assistant, reasoning, and streaming message history cells.
-//! Completed reasoning is retained in the expanded transcript, not compact scrollback.
+//! Completed reasoning remains visible in conversation scrollback and the expanded transcript.
 
 use super::markdown_render_cache::MarkdownRenderCache;
 use super::*;
@@ -900,8 +900,7 @@ pub(crate) fn new_spoken_user_prompt(message: String) -> UserHistoryCell {
     cell
 }
 
-/// Retain a completed reasoning block in the expanded transcript only.
-/// Activity headings belong to the live status row and must not accumulate in scrollback.
+/// Retain a completed reasoning block in conversation scrollback and the expanded transcript.
 ///
 /// The helper snapshots `cwd` into the returned cell so local file links render the same way they
 /// did while the turn was live, even if rendering happens after other app state has advanced. Part
@@ -913,7 +912,7 @@ pub(crate) fn new_reasoning_summary_block(
 ) -> Box<ReasoningSummaryCell> {
     let (header, content) = split_reasoning_summary_parts(&reasoning_parts);
     Box::new(ReasoningSummaryCell::new(
-        header, content, cwd, /*transcript_only*/ true,
+        header, content, cwd, /*transcript_only*/ false,
     ))
 }
 

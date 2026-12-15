@@ -193,12 +193,6 @@ impl StatusIndicatorWidget {
         self.header = header;
     }
 
-    pub(crate) fn extend_reasoning(&mut self, item_id: Option<&str>, part: usize, summary: &str) {
-        if let Some(sample) = &mut self.sample {
-            sample.header.extend(item_id, part, summary);
-        }
-    }
-
     /// Update the details text shown below the header.
     pub(crate) fn update_details(
         &mut self,

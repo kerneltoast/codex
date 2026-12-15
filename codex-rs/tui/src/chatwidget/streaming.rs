@@ -18,17 +18,12 @@ impl ChatWidget {
         MessageVisualizations::new(Some(&self.config), self.thread_id)
     }
 
-    /// Finish the visible line and remember the latest one for the next sample.
+    /// Retain the first complete bold heading in the current reasoning section
     fn refresh_reasoning_heading(&mut self) -> bool {
-        let item_id = self.status_state.reasoning_item_id.as_deref();
-        let part = self.reasoning_summary_parts.len();
-        if let Some(row) = self.bottom_pane.status_widget_mut() {
-            row.extend_reasoning(item_id, part, &self.reasoning_buffer);
-        }
-        if let Some(heading) = StatusHeader::from_summary(item_id, part, &self.reasoning_buffer)
-            && self.reasoning_header.as_ref() != Some(&heading)
+        if self.reasoning_header.is_none()
+            && let Some(heading) = extract_first_bold(&self.reasoning_buffer)
         {
-            self.reasoning_header = Some(heading);
+            self.reasoning_header = Some(StatusHeader::reasoning(heading));
             return true;
         }
         false
@@ -46,6 +41,7 @@ impl ChatWidget {
         self.status_state.reasoning_item_id = Some(id);
         self.reasoning_buffer.clear();
         self.reasoning_summary_parts.clear();
+        self.reasoning_header = None;
         self.restore_reasoning_status_header();
     }
 
@@ -434,7 +430,7 @@ impl ChatWidget {
     }
 
     pub(super) fn on_agent_reasoning_delta(&mut self, delta: String) {
-        // Accumulate the current reasoning block for history and activity text.
+        // Keep the body for scrollback and use only its heading in the status row
         self.reasoning_buffer.push_str(&delta);
 
         if self.safety_buffering_is_waiting() {
@@ -479,19 +475,11 @@ impl ChatWidget {
     }
 
     pub(super) fn on_agent_reasoning_final(&mut self) {
-        // At the end of a reasoning block, record transcript-only content.
+        // Commit completed reasoning to scrollback without folding it into tool activity
         if !self.reasoning_buffer.is_empty() {
             self.reasoning_summary_parts
                 .push(std::mem::take(&mut self.reasoning_buffer));
         }
-        let item_id = self.status_state.reasoning_item_id.as_deref();
-        self.reasoning_header = self
-            .reasoning_summary_parts
-            .iter()
-            .enumerate()
-            .rev()
-            .find_map(|(index, part)| StatusHeader::from_summary(item_id, index, part))
-            .or(self.reasoning_header.take());
         if !self.reasoning_summary_parts.is_empty() {
             let reasoning_parts = std::mem::take(&mut self.reasoning_summary_parts);
             let mut cell =
@@ -499,18 +487,34 @@ impl ChatWidget {
             if let Some(id) = &self.status_state.reasoning_item_id {
                 cell.set_source_item_id(id.clone());
             }
+            let running_tool = self.transcript.active_cell.as_ref().is_some_and(|active| {
+                active
+                    .as_any()
+                    .downcast_ref::<ExecCell>()
+                    .is_some_and(ExecCell::is_active)
+                    || active.as_any().is::<McpToolCallCell>()
+                    || active
+                        .as_any()
+                        .downcast_ref::<history_cell::ComputerActivityCell>()
+                        .is_some_and(history_cell::ComputerActivityCell::is_active)
+            });
+            let transcript_only = cell.is_transcript_only();
             let cell: Box<dyn HistoryCell> = cell;
             let result = match self.transcript.active_cell.as_mut() {
-                Some(active) => active.append_reasoning(cell),
-                None => Err(cell),
+                Some(active) if transcript_only => active.append_reasoning(cell),
+                _ => Err(cell),
             };
             match result {
                 Ok(()) => self.bump_active_cell_revision(),
+                Err(cell) if running_tool => {
+                    // Keep the live tool cell available for its completion event
+                    self.app_event_tx.send(AppEvent::InsertHistoryCell(cell));
+                }
                 Err(cell) => self.add_boxed_history(cell),
             }
         }
         self.reasoning_buffer.clear();
-        // Keep the last useful summary through tools and later empty items.
+        self.reasoning_header = None;
         self.status_state.reasoning_item_id = None;
         self.status_state.reasoning_resume_turn_id = None;
         self.reasoning_summary_parts.clear();
@@ -523,6 +527,7 @@ impl ChatWidget {
             self.reasoning_summary_parts
                 .push(std::mem::take(&mut self.reasoning_buffer));
         }
+        self.reasoning_header = None;
     }
 
     pub(super) fn on_stream_error(&mut self, message: String, additional_details: Option<String>) {

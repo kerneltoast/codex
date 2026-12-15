@@ -794,6 +794,7 @@ impl BottomPane {
         self.status.as_ref()
     }
 
+    #[cfg(test)]
     pub(crate) fn status_widget_mut(&mut self) -> Option<&mut StatusIndicatorWidget> {
         self.status.as_mut()
     }

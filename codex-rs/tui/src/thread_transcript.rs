@@ -175,17 +175,6 @@ pub(crate) fn thread_items_to_transcript_cells(
     let mut cells: TranscriptCells = Vec::new();
     let mut pending = None;
     for item in items {
-        if matches!(item, ThreadItemPayload::Reasoning { .. })
-            && let Some(group) = &mut pending
-        {
-            for cell in item_to_cells(item, cwd, raw_reasoning_visibility, &visualizations) {
-                match group {
-                    PendingActivity::Computer(group) => group.group.push_detail(cell),
-                    PendingActivity::Exploration(group) => group.group.push_detail(cell),
-                }
-            }
-            continue;
-        }
         if let Some(cell) = tools::historical_tool_fallback(&item) {
             PendingActivity::flush(&mut pending, &mut cells);
             cells.push(Arc::new(cell));
@@ -238,9 +227,18 @@ pub(crate) fn thread_items_to_transcript_cells(
             }
             item => {
                 let projected = item_to_cells(item, cwd, raw_reasoning_visibility, &visualizations);
-                if !projected.is_empty() {
-                    PendingActivity::flush(&mut pending, &mut cells);
-                    cells.extend(projected);
+                for cell in projected {
+                    if let Some(group) = &mut pending
+                        && is_hidden_activity_detail(&cell)
+                    {
+                        match group {
+                            PendingActivity::Computer(group) => group.group.push_detail(cell),
+                            PendingActivity::Exploration(group) => group.group.push_detail(cell),
+                        }
+                    } else {
+                        PendingActivity::flush(&mut pending, &mut cells);
+                        cells.push(cell);
+                    }
                 }
             }
         }
@@ -367,7 +365,7 @@ fn item_to_cells(
             }
             if !text.trim().is_empty() {
                 let mut cell =
-                    ReasoningSummaryCell::new(header, text, cwd, /*transcript_only*/ true);
+                    ReasoningSummaryCell::new(header, text, cwd, /*transcript_only*/ false);
                 cell.set_source_item_id(id);
                 cells.push(Arc::new(cell));
             }
