@@ -377,6 +377,7 @@ impl App {
             .agents()
             .active_agent_label(self.current_displayed_thread_id(), self.root_thread_id());
         self.chat_widget.set_active_agent_label(label);
+        self.sync_active_subagent_count();
         self.sync_side_thread_ui();
     }
 
@@ -1352,6 +1353,7 @@ impl App {
             }
             self.apply_thread_settings_to_cached_session(thread_id, &notification.thread_settings)
                 .await;
+            self.refresh_agent_picker();
             if self
                 .threads
                 .pending_server_profiles
@@ -1827,19 +1829,23 @@ impl App {
             .overview
             .requested_permission_profiles
             .remove(&thread_id);
+        let previous = self.task_root;
         let key = self.bind_task_root(thread_id);
-        if self.local_settings.workspace_enabled(&self.config)
-            && matches!(
-                presentation,
-                ThreadAttachPresentation::SessionLineage
-                    | ThreadAttachPresentation::SessionLineageAfterClear
-            )
-        {
-            self.restore_sidebar_agent_outcomes(
-                thread_id,
-                &turns,
-                super::sidebar_subagents::OutcomeReplay::History,
-            );
+        if previous != Some(key) && !self.threads.parked_stores.contains_key(&key) {
+            self.reset_active_subagents(thread_id);
+        }
+        if matches!(
+            presentation,
+            ThreadAttachPresentation::SessionLineage
+                | ThreadAttachPresentation::SessionLineageAfterClear
+        ) {
+            if self.local_settings.workspace_enabled(&self.config) {
+                self.restore_sidebar_agent_outcomes(
+                    thread_id,
+                    &turns,
+                    super::sidebar_subagents::OutcomeReplay::History,
+                );
+            }
             self.queue_sidebar_agent_discovery();
         }
         self.threads.overview.hidden_threads.remove(&thread_id);

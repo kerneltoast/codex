@@ -4,10 +4,12 @@
 //! resuming/forking saved sessions, replacing ChatWidget instances, and maintaining the agent picker
 //! cache used for multi-agent navigation.
 
+use super::agent_navigation::AgentPickerFilter;
 use super::agent_picker::AGENT_PICKER_VIEW_ID;
 use super::app_server_event_targets::ServerNotificationThreadTarget;
 use super::app_server_event_targets::server_notification_thread_target;
 use super::app_server_event_targets::server_request_thread_id;
+use super::sidebar_subagents::AgentSettings;
 use super::thread_attachment::ChannelMode;
 use super::thread_attachment::PreparedAttachment;
 use super::thread_attachment::Selection;
@@ -27,6 +29,7 @@ use crate::startup_draft::StartupDraftPump;
 use codex_app_server_protocol::SkillScope;
 use codex_app_server_protocol::ThreadNameUpdatedNotification;
 use codex_app_server_protocol::ThreadPrepareApprovedPlanParams;
+use codex_app_server_protocol::ThreadStatus;
 use codex_model_provider_info::OPENAI_PROVIDER_ID;
 use std::collections::HashSet;
 
@@ -75,6 +78,28 @@ pub(super) struct LoadedSubagentBackfill {
 
 impl App {
     pub(super) async fn open_agent_picker(&mut self, app_server: &mut AppServerSession) {
+        self.open_agent_picker_with_filter(app_server, AgentPickerFilter::All)
+            .await;
+    }
+
+    pub(super) async fn open_active_agent_picker(&mut self, app_server: &mut AppServerSession) {
+        if self.reconnect.offline {
+            self.chat_widget.add_info_message(
+                "Active subagent status is unavailable while disconnected.".into(),
+                /*hint*/ None,
+            );
+            return;
+        }
+        self.open_agent_picker_with_filter(app_server, AgentPickerFilter::Active)
+            .await;
+    }
+
+    async fn open_agent_picker_with_filter(
+        &mut self,
+        app_server: &mut AppServerSession,
+        filter: AgentPickerFilter,
+    ) {
+        self.agents_mut().picker_filter = filter;
         let backfill = if self.task_root.is_none() {
             self.backfill_loaded_subagent_threads(app_server).await
         } else {
@@ -117,7 +142,7 @@ impl App {
         let path_backed_threads = self
             .agents()
             .ordered_path_backed_subagent_threads(self.root_thread_id());
-        if !path_backed_threads.is_empty() {
+        if filter == AgentPickerFilter::All && !path_backed_threads.is_empty() {
             let running_threads: Vec<_> = path_backed_threads
                 .into_iter()
                 .filter_map(|(thread_id, entry)| {
@@ -187,7 +212,7 @@ impl App {
             return;
         }
 
-        if self.agents().is_empty() {
+        if filter == AgentPickerFilter::All && self.agents().is_empty() {
             self.chat_widget
                 .add_info_message("No agents available yet.".to_string(), /*hint*/ None);
             return;
@@ -207,6 +232,11 @@ impl App {
         selected: Option<ThreadId>,
     ) -> SelectionViewParams {
         let mut threads = self.agents().visible_threads();
+        let active_only = self.agents().picker_filter == AgentPickerFilter::Active;
+        if active_only {
+            let active = self.active_subagent_ids();
+            threads.retain(|(id, _)| active.contains(id));
+        }
         let pending = &self.agents().pending_approvals;
         threads.sort_by_key(|(id, _)| !pending.contains(id));
         let mut row_ids = Vec::with_capacity(threads.len());
@@ -225,6 +255,12 @@ impl App {
                 }
                 let name = self.thread_label(thread_id);
                 let uuid = thread_id.to_string();
+                let settings = self.agent_picker_thread_settings(thread_id);
+                let model = settings.model.as_deref().unwrap_or("unknown");
+                let effort = settings
+                    .effort
+                    .as_ref()
+                    .map_or("unknown", |effort| effort.as_str());
                 SelectionItem {
                     name: if is_pending {
                         format!("{name} (needs approval)")
@@ -232,13 +268,14 @@ impl App {
                         name.clone()
                     },
                     name_prefix_spans: agent_picker_status_dot_spans(entry.is_closed),
+                    category_tag: Some(format!("{model} · {effort}")),
                     description: Some(uuid.clone()),
                     is_current,
                     actions: vec![Box::new(move |tx| {
                         tx.send(AppEvent::SelectAgentThread(thread_id));
                     })],
                     dismiss_on_select: true,
-                    search_value: Some(format!("{name} {uuid}")),
+                    search_value: Some(format!("{name} {uuid} {model} {effort}")),
                     ..Default::default()
                 }
             })
@@ -247,8 +284,19 @@ impl App {
 
         SelectionViewParams {
             view_id: Some(AGENT_PICKER_VIEW_ID),
-            title: Some("Subagents".to_string()),
-            subtitle: Some(AgentNavigationState::picker_subtitle()),
+            title: Some(
+                if active_only {
+                    "Active subagents"
+                } else {
+                    "Subagents"
+                }
+                .to_string(),
+            ),
+            subtitle: Some(if active_only && items.is_empty() {
+                "No active subagents.".to_string()
+            } else {
+                AgentNavigationState::picker_subtitle()
+            }),
             footer_hint: Some(standard_popup_hint_line()),
             items,
             initial_selected_idx,
@@ -297,7 +345,20 @@ impl App {
 
     pub(super) fn record_sub_agent_activity(&mut self, activity: SubAgentActivityDisplay) {
         let id = activity.thread_id;
-        self.agents_mut().record_sub_agent_activity(activity);
+        if self.is_sidebar_agent(id) {
+            // The sidebar resolves child turns even without a subscription.
+            // Replaying the parent's item here can otherwise stop newer work.
+            self.agents_mut().remember_agent_path(&activity);
+            if let Some(running) = self
+                .root_thread_id()
+                .and_then(|root| self.threads.sidebars.get(&Some(root)))
+                .and_then(|pane| pane.agents.observed_running(id))
+            {
+                self.agents_mut().record_liveness(id, running);
+            }
+        } else {
+            self.agents_mut().record_sub_agent_activity(activity);
+        }
         self.restore_discovered_agent(id);
     }
 
@@ -2007,6 +2068,10 @@ impl App {
             return LoadedSubagentBackfill::default();
         };
 
+        if !self.is_agent_picker_root(app_server.backend_id().thread(root_thread_id)) {
+            return LoadedSubagentBackfill::default();
+        }
+
         let loaded_thread_ids = match app_server
             .thread_loaded_list(ThreadLoadedListParams {
                 cursor: None,
@@ -2058,7 +2123,19 @@ impl App {
                 .thread_event_channels
                 .get(&thread.thread_id)
                 .is_some_and(|channel| channel.attachment() == ThreadEventAttachment::Live);
-            let is_closed = !has_live_channel && thread.is_closed;
+            let is_closed = !has_live_channel && matches!(thread.status, ThreadStatus::NotLoaded);
+            let is_running = matches!(thread.status, ThreadStatus::Active { .. });
+            self.seed_discovered_sidebar_agent(
+                root_thread_id,
+                thread.thread_id,
+                &thread.status,
+                AgentSettings {
+                    model: thread.model,
+                    effort: thread.reasoning_effort,
+                },
+                has_live_channel,
+                /*preserve_live_settings*/ false,
+            );
             if thread.blocks_direct_input {
                 self.agents_mut().mark_parent_owned(thread.thread_id);
             }
@@ -2073,7 +2150,7 @@ impl App {
             // A live channel can have an empty store after a successful spawn. Only apply server
             // status for channels that would otherwise need another liveness read.
             if !has_live_channel {
-                if thread.is_running {
+                if is_running {
                     self.agents_mut().mark_running(thread.thread_id);
                 } else {
                     self.agents_mut()

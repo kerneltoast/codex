@@ -519,6 +519,8 @@ pub(crate) enum AppEvent {
     },
     /// Open the agent picker for switching active threads.
     OpenAgentPicker,
+    /// List unfinished work in the primary conversation's subagent tree
+    ShowActiveSubagents,
     /// Discover saved subagents on the owning backend after attaching a primary thread.
     DiscoverSidebarAgents(crate::backend_id::ThreadKey),
     ReplayAgentApprovals(crate::backend_id::ThreadKey),

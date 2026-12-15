@@ -437,6 +437,11 @@ impl App {
         key: ThreadKey,
         notification: &ServerNotification,
     ) {
+        if !super::sidebar_subagents::affects_agent_picker(notification)
+            || self.check_thread_owner(key).is_err()
+        {
+            return;
+        }
         let id = key.thread_id;
         // An older completion must not stop a newer turn.
         if matches!(notification, ServerNotification::TurnCompleted(_))
@@ -445,42 +450,50 @@ impl App {
         {
             return;
         }
-        let mut update = |apply: &dyn Fn(&mut AgentNavigationState)| {
-            for (key, navigation) in self
-                .threads
-                .agents
-                .parked_trees(key, &self.threads.parked_stores)
+        // A child can publish its settings or terminal state before its ancestry
+        // arrives. Each parked root retains only bounded, unconfirmed observations;
+        // they cannot enter its active list without confirmation of that ancestry.
+        for (&owner, navigation) in &mut self.threads.agents.roots {
+            if owner.backend_id != key.backend_id
+                || !self.threads.parked_stores.contains_key(&owner)
             {
-                let root = key.thread_id;
-                if let Some(pane) = self.threads.sidebars.get_mut(&Some(root)) {
-                    pane.agents.observe_status(notification);
+                continue;
+            }
+            let root = owner.thread_id;
+            let widget = self
+                .thread_views
+                .get_mut(owner)
+                .filter(|view| matches!(view.parked, Some(ParkedView::Root(_))))
+                .map(|view| &mut view.chat_widget);
+            let agents = &mut self.threads.sidebars.entry(Some(root)).or_default().agents;
+            agents.observe_parked_event(root, notification, navigation);
+            if root != id && navigation.get(&id).is_some() {
+                if let Some(visibility) =
+                    AgentPickerThreadVisibility::for_notification(notification)
+                {
+                    navigation.set_picker_thread_visibility(id, visibility);
+                } else {
+                    match notification {
+                        ServerNotification::TurnStarted(_) => navigation.mark_running(id),
+                        ServerNotification::TurnCompleted(event)
+                            if event.turn.status != TurnStatus::InProgress =>
+                        {
+                            navigation
+                                .record_liveness(id, agents.observed_running(id).unwrap_or(false));
+                        }
+                        ServerNotification::ThreadDeleted(_) => navigation.remove(id),
+                        ServerNotification::ThreadClosed(_) => navigation.mark_closed(id),
+                        ServerNotification::ThreadStatusChanged(event) => {
+                            let running = matches!(event.status, ThreadStatus::Active { .. });
+                            navigation.set_running(id, running);
+                        }
+                        _ => {}
+                    }
                 }
-                if root != id {
-                    apply(navigation);
-                }
             }
-        };
-        if let Some(visibility) = AgentPickerThreadVisibility::for_notification(notification) {
-            update(&|nav| nav.set_picker_thread_visibility(id, visibility));
-            return;
-        }
-        match notification {
-            ServerNotification::TurnStarted(_) => update(&|nav| nav.mark_running(id)),
-            ServerNotification::TurnCompleted(event)
-                if event.turn.status != TurnStatus::InProgress =>
-            {
-                update(&|nav| nav.mark_stopped(id));
+            if let Some(widget) = widget {
+                widget.set_active_subagent_count(agents.active_count(navigation));
             }
-            ServerNotification::ThreadDeleted(_) => update(&|nav| nav.remove(id)),
-            ServerNotification::ThreadClosed(_) => update(&|nav| nav.mark_closed(id)),
-            ServerNotification::ThreadStatusChanged(event) => {
-                let running = matches!(event.status, ThreadStatus::Active { .. });
-                update(&|nav| nav.set_running(id, running));
-            }
-            ServerNotification::ThreadStarted(_)
-            | ServerNotification::ItemStarted(_)
-            | ServerNotification::ItemCompleted(_) => update(&|_| {}),
-            _ => {}
         }
     }
 
@@ -544,14 +557,9 @@ impl App {
                 .get_mut(key)
                 .filter(|view| matches!(view.parked, Some(ParkedView::Root(_))))
                 .map(|view| &mut view.chat_widget);
-            if widget
-                .as_ref()
-                .is_some_and(|w| w.local_settings.workspace_enabled(w.config_ref()))
-            {
-                let agents = &mut self.threads.sidebars.entry(Some(root)).or_default().agents;
-                navigation.needs_discovery |=
-                    agents.observe_parked_child(root, parent.thread_id, child, confirmed);
-            }
+            let agents = &mut self.threads.sidebars.entry(Some(root)).or_default().agents;
+            navigation.needs_discovery |=
+                agents.observe_parked_child(root, parent.thread_id, child, confirmed);
             update(navigation, widget);
         }
         if self.shares_parked_child(parent, child) {

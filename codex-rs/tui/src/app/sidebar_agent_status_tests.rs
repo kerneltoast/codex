@@ -1,6 +1,7 @@
 #![cfg(test)]
 
 use super::*;
+use codex_app_server_protocol::CollabAgentTool;
 use codex_app_server_protocol::ItemCompletedNotification;
 use codex_app_server_protocol::ThreadClosedNotification;
 use codex_app_server_protocol::ThreadStatusChangedNotification;
@@ -9,6 +10,10 @@ use crossterm::event::MouseEventKind;
 use pretty_assertions::assert_eq;
 use std::collections::HashMap;
 use std::collections::HashSet;
+
+fn observe(notification: &ServerNotification, overview: &mut Overview) {
+    super::observe(notification, overview, /*primary*/ None, |_, _| {});
+}
 
 #[test]
 fn idle_preserves_explicit_outcome_until_new_work() {

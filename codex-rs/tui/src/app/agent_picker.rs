@@ -3,9 +3,11 @@
 use super::agent_navigation::AgentPickerThreadVisibility;
 use super::app_server_event_targets::ServerNotificationThreadTarget;
 use super::app_server_event_targets::server_notification_thread_target;
+use super::sidebar_subagents::AgentSettings;
 use super::sidebar_subagents::PendingLink;
 use super::*;
 use crate::app_event::AgentPickerThreadRefresh;
+use crate::backend_id::ThreadKey;
 use crate::multi_agents::CollabHistoryCell;
 use codex_app_server_protocol::RequestId;
 use codex_app_server_protocol::SortDirection;
@@ -94,15 +96,27 @@ impl App {
         }
     }
 
+    pub(super) fn is_agent_picker_root(&self, key: ThreadKey) -> bool {
+        self.task_root == Some(key) && self.check_thread_owner(key).is_ok()
+    }
+
     pub(super) fn refresh_agent_picker_threads(
         &mut self,
         app_server: &AppServerSession,
         root: ThreadId,
     ) {
+        let key = app_server.backend_id().thread(root);
+        if !self.is_agent_picker_root(key) {
+            return;
+        }
+        if app_server.thread_params_mode() == crate::app_server_session::ThreadParamsMode::Cloud {
+            // Cloud cannot filter its thread list by ancestor or subagent source
+            self.agents_mut().needs_discovery = false;
+            return;
+        }
         let Some(request_id) = self.agents_mut().begin_picker_refresh(root) else {
             return;
         };
-        let key = app_server.backend_id().thread(root);
         let request_handle = app_server.request_handle();
         let app_event_tx = self.app_event_tx.clone();
         tokio::spawn(async move {
@@ -195,15 +209,15 @@ impl App {
         request_id: Uuid,
         result: Result<AgentPickerThreadRefresh, String>,
     ) -> Option<PendingLink> {
+        if !self.is_agent_picker_root(app_server.backend_id().thread(root)) {
+            return None;
+        }
         let completion = self.agents_mut().finish_picker_refresh(root, request_id)?;
         let pending_link = self
             .threads
             .sidebars
             .get_mut(&Some(root))
             .and_then(|pane| pane.agents.pending_link.take());
-        if self.root_thread_id() != Some(root) {
-            return None;
-        }
         let refresh = match result {
             Ok(refresh) => refresh,
             Err(err) => {
@@ -219,7 +233,20 @@ impl App {
             if self.claim_thread_owner(owner.thread(thread_id)).is_err() {
                 continue;
             }
-            let sidebar_agent = self.confirm_sidebar_agent(root, thread_id);
+            let status_changed = completion.status_changed_threads.contains(&thread_id);
+            if self.confirm_sidebar_agent(root, thread_id) {
+                self.seed_discovered_sidebar_agent(
+                    root,
+                    thread_id,
+                    &thread.status,
+                    AgentSettings {
+                        model: thread.model.clone(),
+                        effort: thread.reasoning_effort.clone(),
+                    },
+                    status_changed,
+                    completion.settings_changed_threads.contains(&thread_id),
+                );
+            }
             if !completion.visibility_changed_threads.contains(&thread_id) {
                 self.update_agent_picker_thread_visibility(
                     thread_id,
@@ -232,10 +259,25 @@ impl App {
                 .get(&thread_id)
                 .is_some_and(|channel| channel.attachment() == ThreadEventAttachment::Live);
             let previous = self.agents().get(&thread_id);
-            let is_running = matches!(thread.status, ThreadStatus::Active { .. });
-            let update_liveness = previous.is_none() || !is_running;
-            let is_closed = !live && matches!(thread.status, ThreadStatus::NotLoaded);
-            if !is_closed && let Some(closed) = previous.filter(|entry| entry.is_closed) {
+            // Confirmation can recover a notification received before the child was known.
+            // Use that observation for navigation too, even without a live event channel.
+            let observed_running = if status_changed {
+                self.threads
+                    .sidebars
+                    .get(&Some(root))
+                    .and_then(|pane| pane.agents.observed_running(thread_id))
+            } else {
+                None
+            };
+            let is_running =
+                observed_running.unwrap_or(matches!(thread.status, ThreadStatus::Active { .. }));
+            let observed_active = observed_running == Some(true);
+            let is_closed =
+                !live && !observed_active && matches!(thread.status, ThreadStatus::NotLoaded);
+            if !is_closed
+                && !observed_active
+                && let Some(closed) = previous.filter(|entry| entry.is_closed)
+            {
                 // The child may have closed while discovery was in flight. Its name is
                 // still useful, even though the list cannot reopen it.
                 if closed.agent_nickname.is_none() && thread.agent_nickname.is_some() {
@@ -261,11 +303,8 @@ impl App {
             }
             self.upsert_agent_picker_thread(thread_id, agent_nickname, agent_role, is_closed);
             self.agents_mut().set_agent_path(thread_id, agent_path);
-            if !live && update_liveness {
-                self.agents_mut().set_running(thread_id, is_running);
-            }
-            if sidebar_agent && !live {
-                self.seed_discovered_sidebar_agent(root, thread_id, &thread.status);
+            if !live {
+                self.agents_mut().record_liveness(thread_id, is_running);
             }
         }
         for (thread_id, metadata) in refresh.archived_threads {
@@ -326,10 +365,11 @@ impl App {
         thread_id: ThreadId,
         visibility: AgentPickerThreadVisibility,
     ) {
-        if matches!(visibility, AgentPickerThreadVisibility::Hidden)
-            && let Some(channel) = self.threads.thread_event_channels.get_mut(&thread_id)
-        {
-            channel.mark_replay_only();
+        if matches!(visibility, AgentPickerThreadVisibility::Hidden) {
+            self.clear_active_subagent(thread_id);
+            if let Some(channel) = self.threads.thread_event_channels.get_mut(&thread_id) {
+                channel.mark_replay_only();
+            }
         }
         self.agents_mut()
             .set_picker_thread_visibility(thread_id, visibility);

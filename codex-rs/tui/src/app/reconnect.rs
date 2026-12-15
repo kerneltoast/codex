@@ -369,6 +369,9 @@ impl App {
             self.reconnect.offline = true;
             self.chat_widget.config_panel_reasoning_summary = None;
             self.chat_widget.refresh_config_panel(/*notice*/ None);
+            if let Some(root) = self.root_thread_id() {
+                self.reset_active_subagents(root);
+            }
             self.account_email_request_id = None;
             // Cached blank sessions are usable only while this connection owns a subscription.
             self.threads.overview.blank_sessions.retain(|id, _| {
@@ -876,6 +879,8 @@ impl App {
         }
         self.reconnect.interrupted_daybreak_switch = None;
         self.reconnect.offline = false;
+        self.queue_sidebar_agent_discovery();
+        self.sync_active_subagent_count();
         if self.chat_widget.refresh_config_panel(/*notice*/ None) {
             self.app_event_tx
                 .send(AppEvent::RefreshConfigReasoningSummary);

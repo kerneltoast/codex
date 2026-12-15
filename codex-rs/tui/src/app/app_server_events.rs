@@ -245,10 +245,14 @@ impl App {
                 self.agents_overview.usage_disabled = false;
                 self.repaint_agents_overview();
                 self.refresh_agents_overview_threads(app_server_client);
-                if let Some(root_thread_id) = self.root_thread_id()
-                    && !self.agents_mut().queue_picker_refresh(root_thread_id)
+                if let Some(root) = self.task_root
+                    && root.backend_id == owner
+                    && self.check_thread_owner(root).is_ok()
                 {
-                    self.refresh_agent_picker_threads(app_server_client, root_thread_id);
+                    self.reset_active_subagents(root.thread_id);
+                    // Missed events invalidate any snapshot already in flight
+                    self.agents_mut().picker_refresh = None;
+                    self.refresh_agent_picker_threads(app_server_client, root.thread_id);
                 }
             }
             AppServerEvent::ServerNotification(notification) => {
@@ -504,7 +508,12 @@ impl App {
         } else {
             false
         };
-        self.observe_sidebar_agent_event(&notification);
+        if self.task_root.is_some_and(|root| {
+            root.backend_id == app_server_client.backend_id()
+                && self.check_thread_owner(root).is_ok()
+        }) {
+            self.observe_sidebar_agent_event(&notification);
+        }
         if let ServerNotification::ThreadStatusChanged(status) = &notification {
             let _ = self.dynamic_tool_status_updates.send(status.clone());
         }

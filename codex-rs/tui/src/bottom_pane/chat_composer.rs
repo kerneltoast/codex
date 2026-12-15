@@ -201,6 +201,8 @@
 //! On the `Enter` and `Tab` submission paths, normal prompts, disallowed slash commands, and `!`
 //! shell commands return `ParentOwnedInputBlocked` without clearing the draft. Bare local and
 //! navigation slash commands remain available so users can leave or manage the view.
+//! `/subagents` opens the subagent picker with each thread's configured model and reasoning effort.
+//! `/subagents-active` opens the same picker filtered to active subagents.
 //! Exports and local display commands (`/title` and `/statusline`) also accept arguments.
 //!
 //! While disconnected, `handle_restricted_key` keeps the draft editable without submission.
@@ -569,6 +571,7 @@ fn parent_owned_command_is_allowed(command: SlashCommand, args: &str) -> bool {
                 | SlashCommand::Btw
                 | SlashCommand::Agents
                 | SlashCommand::MultiAgents
+                | SlashCommand::ActiveSubagents
                 | SlashCommand::Vim
                 | SlashCommand::Keymap
                 | SlashCommand::Config

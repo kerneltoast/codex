@@ -558,7 +558,7 @@ impl App {
         {
             let id = activity.thread_id;
             self.update_parked_child(key, id, /*confirmed*/ false, |navigation, _| {
-                navigation.record_sub_agent_activity(activity.clone());
+                navigation.remember_agent_path(&activity);
             });
         } else if affects_stream && let ServerNotification::ItemCompleted(item) = notification {
             self.observe_parked_spawn(key, &item.item.payload);

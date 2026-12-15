@@ -86,6 +86,8 @@ pub enum SlashCommand {
     TestApproval,
     #[strum(serialize = "subagents")]
     MultiAgents,
+    #[strum(serialize = "subagents-active")]
+    ActiveSubagents,
     // Debugging commands.
     #[strum(serialize = "debug-m-drop")]
     MemoryDrop,
@@ -152,6 +154,7 @@ impl SlashCommand {
             SlashCommand::Dot => "open your Dot conversation",
             SlashCommand::Agents => "open the agent command center",
             SlashCommand::MultiAgents => "switch between this session's subagents",
+            SlashCommand::ActiveSubagents => "switch between this session's active subagents",
             SlashCommand::Side | SlashCommand::Btw => "start a side conversation",
             SlashCommand::Permissions => "choose what Codex is allowed to do",
             SlashCommand::Keymap => "remap TUI shortcuts",
@@ -257,6 +260,7 @@ impl SlashCommand {
                 | SlashCommand::Dot
                 | SlashCommand::Agents
                 | SlashCommand::MultiAgents
+                | SlashCommand::ActiveSubagents
                 | SlashCommand::Quit
                 | SlashCommand::Exit
                 | SlashCommand::Status
@@ -338,7 +342,9 @@ impl SlashCommand {
             SlashCommand::Rollout => true,
             SlashCommand::TestApproval => true,
             SlashCommand::Dot => true,
-            SlashCommand::Agents | SlashCommand::MultiAgents => true,
+            SlashCommand::Agents | SlashCommand::MultiAgents | SlashCommand::ActiveSubagents => {
+                true
+            }
             SlashCommand::Config | SlashCommand::Theme | SlashCommand::Pets => false,
         }
     }

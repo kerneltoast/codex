@@ -360,6 +360,7 @@ pub(crate) struct BottomPane {
     /// When a status row exists, this summary is mirrored inline in that row;
     /// when no status row exists, it renders as its own footer row.
     unified_exec_footer: UnifiedExecFooter,
+    active_subagent_count: usize,
     /// Preview of pending steers and queued drafts shown above the composer.
     pending_input_preview: PendingInputPreview,
     /// Inactive threads with pending approval requests.
@@ -454,6 +455,7 @@ impl BottomPane {
             inline_banner: None,
             status_timer: crate::status_indicator_widget::StatusTimer::default(),
             unified_exec_footer: UnifiedExecFooter::new(),
+            active_subagent_count: 0,
             pending_input_preview: PendingInputPreview::new(),
             pending_thread_approvals: PendingThreadApprovals::new(),
             esc_backtrack_hint: false,
@@ -2867,11 +2869,22 @@ impl BottomPane {
             {
                 flex.push(/*flex*/ 0, RenderableItem::Owned("".into()));
             }
+            if self.active_subagent_count > 0 {
+                let count = self.active_subagent_count;
+                let noun = if count == 1 { "subagent" } else { "subagents" };
+                flex.push(
+                    /*flex*/ 0,
+                    RenderableItem::Owned(
+                        Line::from(format!("  {count} active {noun}").dim()).into(),
+                    ),
+                );
+            }
             let question_summary = self.question_summary(Instant::now());
             // History overlays must not clear the status and previews above this composer.
             if options.command_popup_placement == CommandPopupPlacement::Overlay
                 && (has_status_or_footer
                     || has_inline_previews
+                    || self.active_subagent_count > 0
                     || self.inline_banner.is_some()
                     || question_summary.is_some())
             {
@@ -2955,6 +2968,13 @@ impl BottomPane {
     /// the label several times while the visible thread settles.
     pub(crate) fn set_active_agent_label(&mut self, active_agent_label: Option<String>) {
         if self.composer.set_active_agent_label(active_agent_label) {
+            self.request_redraw();
+        }
+    }
+
+    pub(crate) fn set_active_subagent_count(&mut self, count: usize) {
+        if self.active_subagent_count != count {
+            self.active_subagent_count = count;
             self.request_redraw();
         }
     }

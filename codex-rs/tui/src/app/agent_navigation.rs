@@ -55,12 +55,21 @@ pub(crate) struct AgentNavigationState {
     pub(super) pending_approvals: HashSet<ThreadId>,
     /// Thread IDs in the currently rendered picker, so a refresh can restore its cursor by ID.
     pub(super) picker_row_ids: Vec<ThreadId>,
+    /// Retained across background refreshes of the shared subagent picker
+    pub(super) picker_filter: AgentPickerFilter,
     /// Coalesces root refreshes while rejecting replies from a previous session.
     pub(super) picker_refresh: Option<AgentPickerRefreshState>,
     /// Ancestry discovery is queued or needed for a child observed while parked.
     pub(super) needs_discovery: bool,
     /// A successful loaded-thread search need not be repeated until the next visit.
     pub(super) backfilled: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) enum AgentPickerFilter {
+    #[default]
+    All,
+    Active,
 }
 
 /// Direction of keyboard traversal through the first-seen order.
@@ -93,6 +102,8 @@ pub(super) struct AgentPickerRefreshState {
     pub(super) root: ThreadId,
     request_id: Uuid,
     pub(super) visibility_changed_threads: HashSet<ThreadId>,
+    pub(super) status_changed_threads: HashSet<ThreadId>,
+    pub(super) settings_changed_threads: HashSet<ThreadId>,
     pub(super) follow_up_requested: bool,
 }
 
@@ -123,6 +134,8 @@ impl AgentNavigationState {
             root: thread_id,
             request_id,
             visibility_changed_threads: HashSet::new(),
+            status_changed_threads: HashSet::new(),
+            settings_changed_threads: HashSet::new(),
             follow_up_requested: false,
         });
         Some(request_id)
@@ -215,7 +228,7 @@ impl AgentNavigationState {
         );
     }
 
-    pub(crate) fn record_sub_agent_activity(&mut self, activity: SubAgentActivityDisplay) {
+    pub(super) fn remember_agent_path(&mut self, activity: &SubAgentActivityDisplay) {
         if !self.threads.contains_key(&activity.thread_id) {
             self.order.push(activity.thread_id);
         }
@@ -229,7 +242,25 @@ impl AgentNavigationState {
                     is_running: false,
                     is_closed: false,
                 });
-        entry.agent_path = Some(activity.agent_path);
+        entry.agent_path = Some(activity.agent_path.clone());
+    }
+
+    pub(super) fn record_liveness(&mut self, id: ThreadId, running: bool) {
+        if self.get(&id).is_none() {
+            return;
+        }
+        if running {
+            self.mark_running(id);
+        } else {
+            self.mark_stopped(id);
+        }
+    }
+
+    pub(crate) fn record_sub_agent_activity(&mut self, activity: SubAgentActivityDisplay) {
+        self.remember_agent_path(&activity);
+        let Some(entry) = self.threads.get_mut(&activity.thread_id) else {
+            return;
+        };
         if activity.is_running_hint
             && !entry.is_closed
             && !self.stopped_threads.contains(&activity.thread_id)

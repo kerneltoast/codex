@@ -3942,6 +3942,9 @@ impl App {
                 self.stop_agents_overview_thread(app_server, thread_id)
                     .await;
             }
+            AppEvent::ShowActiveSubagents => {
+                self.open_active_agent_picker(app_server).await;
+            }
             AppEvent::OpenAgentPicker => {
                 self.open_agent_picker(app_server).await;
             }
@@ -3951,7 +3954,11 @@ impl App {
                 }
             }
             AppEvent::DiscoverSidebarAgents(root) => {
-                if self.task_root == Some(root) && app_server.backend_id() == root.backend_id && !self.reconnect.offline {
+                if self.task_root == Some(root)
+                    && app_server.backend_id() == root.backend_id
+                    && !self.reconnect.offline
+                    && !self.agents_mut().queue_picker_refresh(root.thread_id)
+                {
                     self.refresh_agent_picker_threads(app_server, root.thread_id);
                     tui.frame_requester().schedule_frame();
                 }

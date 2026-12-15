@@ -504,6 +504,9 @@ impl ChatWidget {
             SlashCommand::MultiAgents => {
                 self.app_event_tx.send(AppEvent::OpenAgentPicker);
             }
+            SlashCommand::ActiveSubagents => {
+                self.app_event_tx.send(AppEvent::ShowActiveSubagents);
+            }
             SlashCommand::Permissions => {
                 // Hold queued prompts while the app checks whether it can open the menu.
                 self.set_queue_autosend_suppressed(/*suppressed*/ true);
@@ -1491,6 +1494,7 @@ impl ChatWidget {
             | SlashCommand::Dot
             | SlashCommand::Agents
             | SlashCommand::MultiAgents
+            | SlashCommand::ActiveSubagents
             | SlashCommand::Permissions
             | SlashCommand::ElevateSandbox
             | SlashCommand::Experimental

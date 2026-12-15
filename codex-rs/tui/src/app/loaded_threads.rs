@@ -19,21 +19,23 @@ use codex_app_server_protocol::SessionSource;
 use codex_app_server_protocol::Thread;
 use codex_app_server_protocol::ThreadStatus;
 use codex_protocol::ThreadId;
+use codex_protocol::openai_models::ReasoningEffort;
 use codex_protocol::protocol::SubAgentSource;
 use std::collections::HashMap;
 use std::collections::HashSet;
 
 /// A subagent thread discovered by the spawn-tree walk, carrying just enough metadata for the
 /// TUI to register it in the navigation cache and rendering metadata map.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct LoadedSubagentThread {
     pub(crate) thread_id: ThreadId,
     pub(crate) agent_nickname: Option<String>,
     pub(crate) agent_role: Option<String>,
     pub(crate) agent_path: Option<String>,
     pub(crate) blocks_direct_input: bool,
-    pub(crate) is_running: bool,
-    pub(crate) is_closed: bool,
+    pub(crate) status: ThreadStatus,
+    pub(crate) model: Option<String>,
+    pub(crate) reasoning_effort: Option<ReasoningEffort>,
 }
 
 /// Walks the spawn tree rooted at `root_thread_id` and returns every descendant subagent.
@@ -65,7 +67,7 @@ pub(crate) fn find_loaded_subagent_threads(
     let mut pending = vec![root_thread_id];
     while let Some(parent_thread_id) = pending.pop() {
         for (thread_id, thread) in &threads_by_id {
-            if included.contains(thread_id) {
+            if *thread_id == root_thread_id || included.contains(thread_id) {
                 continue;
             }
 
@@ -90,8 +92,9 @@ pub(crate) fn find_loaded_subagent_threads(
                 .remove(&thread_id)
                 .map(|thread| LoadedSubagentThread {
                     blocks_direct_input: thread_blocks_direct_input(&thread),
-                    is_running: matches!(&thread.status, ThreadStatus::Active { .. }),
-                    is_closed: matches!(&thread.status, ThreadStatus::NotLoaded),
+                    status: thread.status,
+                    model: thread.model,
+                    reasoning_effort: thread.reasoning_effort,
                     thread_id,
                     agent_nickname: thread.agent_nickname,
                     agent_role: thread.agent_role,
@@ -247,8 +250,11 @@ mod tests {
                     agent_nickname: Some("Scout".to_string()),
                     agent_role: Some("explorer".to_string()),
                     agent_path: None,
-                    is_running: true,
-                    is_closed: false,
+                    status: ThreadStatus::Active {
+                        active_flags: Vec::new()
+                    },
+                    model: None,
+                    reasoning_effort: None,
                 },
                 LoadedSubagentThread {
                     blocks_direct_input: true,
@@ -256,8 +262,9 @@ mod tests {
                     agent_nickname: Some("Atlas".to_string()),
                     agent_role: Some("worker".to_string()),
                     agent_path: None,
-                    is_running: false,
-                    is_closed: true,
+                    status: ThreadStatus::NotLoaded,
+                    model: None,
+                    reasoning_effort: None,
                 },
             ]
         );
