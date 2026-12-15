@@ -12,7 +12,6 @@ use codex_app_server_protocol::ClientRequest;
 use codex_app_server_protocol::RemoteControlConnectionStatus;
 use codex_app_server_protocol::RemoteControlPairingStartParams;
 use codex_app_server_protocol::RemoteControlPairingStartResponse;
-use codex_features::Feature;
 use std::time::Duration;
 
 const OPERATION_TIMEOUT: Duration = Duration::from_secs(/*secs*/ 30);
@@ -191,7 +190,7 @@ pub(super) fn handle(app: &mut App, backends: &BackendSessions, event: AppEvent)
     app.remote_control_pending = true;
     let backend_id = daemon.backend_id();
     let tx = app.app_event_tx.channel();
-    let updates_allowed = app.config.features.enabled(Feature::DaemonUpdates);
+    let updates_allowed = app.config.features.local_daemon_install_allowed();
     tokio::spawn(async move {
         let operation = async {
             match verified_daemon_session(endpoint.as_path(), backend_id, updates_allowed).await {

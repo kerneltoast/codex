@@ -341,7 +341,7 @@ impl App {
                 let policy_error = if self.daemon_cli_executable.is_some()
                     && !matches!(self.app_server_target, AppServerTarget::Remote { .. } | AppServerTarget::Cloud)
                 {
-                    codex_app_server_daemon::ensure_updates_allowed().await.err().map(|error| error.to_string())
+                    codex_app_server_daemon::ensure_local_install_allowed().await.err().map(|error| error.to_string())
                 } else {
                     None
                 };
@@ -361,13 +361,19 @@ impl App {
                 }
             }
             AppEvent::ConfirmDaemonUpdate(source) => {
-                match codex_app_server_daemon::ensure_updates_allowed().await {
+                match source.ensure_allowed().await {
                     Ok(()) => self.confirm_daemon_update(source),
                     Err(error) => self.chat_widget.add_error_message(error.to_string()),
                 }
             }
             AppEvent::RunDaemonUpdate(source) => {
-                if let Err(error) = codex_app_server_daemon::ensure_updates_allowed().await {
+                if !UpdateAction::Daemon(source).is_allowed() {
+                    self.chat_widget.add_error_message(
+                        codex_install_context::OFFICIAL_CODEX_UPDATES_DISABLED_MESSAGE.to_string(),
+                    );
+                    return Ok(AppRunControl::Continue);
+                }
+                if let Err(error) = source.ensure_allowed().await {
                     self.chat_widget.add_error_message(error.to_string());
                     return Ok(AppRunControl::Continue);
                 }

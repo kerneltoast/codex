@@ -26,6 +26,21 @@ pub struct InstallRequest {
     pub restart_required: bool,
 }
 
+/// A missing daemon cannot be seeded from an unpackaged CLI executable.
+/// Existing selections and invalid packages produce their own errors instead.
+#[derive(Debug)]
+pub struct MissingLocalPackage;
+
+impl std::fmt::Display for MissingLocalPackage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "this CLI has no complete local package; run this build from a complete local Codex CLI package",
+        )
+    }
+}
+
+impl std::error::Error for MissingLocalPackage {}
+
 /// Prepare a missing package while the caller holds the daemon operation lock.
 pub(super) async fn prepare(daemon: &Daemon, settings: &DaemonSettings) -> Result<()> {
     let source = InstallContext::current().package_layout.as_ref();
@@ -51,7 +66,7 @@ pub async fn update_from_cli(
     #[cfg(windows)]
     crate::backend::windows::ensure_not_elevated()?;
     let daemon = Daemon::from_environment()?;
-    crate::update_policy::ensure_allowed(&daemon).await?;
+    crate::update_policy::ensure_local_install_allowed(&daemon).await?;
     let settings = daemon.load_settings().await?;
     let source = InstallContext::current().package_layout.as_ref();
     if !Box::pin(prepare_from_package(
@@ -75,7 +90,7 @@ pub async fn update_from_cli(
             .ok()
             .map(|info| info.app_server_version),
         managed_codex_path,
-        message: "The CLI package is selected and pinned. Run `codex app-server daemon update` to return to production updates.".to_string(),
+        message: "The CLI package is selected and pinned. Official Codex updates are disabled in this build.".to_string(),
     }))
 }
 
@@ -155,9 +170,7 @@ async fn prepare_from_package(
         mode == InstallMode::Replace || (previous_link.is_none() && !installed),
         "daemon selection changed; retry the command"
     );
-    let source = source.context(
-        "this CLI has no complete local package; install a packaged Codex CLI or use the standalone installer",
-    )?;
+    let source = source.ok_or(MissingLocalPackage)?;
     anyhow::ensure!(
         !root.canonicalize()?.starts_with(source.canonicalize()?),
         "CODEX_HOME must be outside the source CLI package"
@@ -213,7 +226,7 @@ async fn prepare_from_package(
         None // Initial startup already holds the operation lock.
     };
     let current_settings = if mode == InstallMode::Replace {
-        crate::update_policy::ensure_allowed(daemon).await?;
+        crate::update_policy::ensure_local_install_allowed(daemon).await?;
         Some(daemon.load_settings().await?)
     } else {
         None
@@ -325,7 +338,7 @@ async fn prepare_from_package(
     }
     if !installed {
         if mode == InstallMode::Replace {
-            crate::update_policy::ensure_allowed(daemon).await?;
+            crate::update_policy::ensure_local_install_allowed(daemon).await?;
         }
         // Check both PID namespaces under the locks before publishing: even
         // creating the release can make a dangling selection live again.
@@ -385,16 +398,6 @@ async fn prepare_from_package(
         std::fs::rename(stage.path(), &release)?;
     }
     let release = release.canonicalize()?;
-    let standalone = home.join("packages/standalone");
-    let canonical_source = source.canonicalize()?;
-    let follows_latest = mode == InstallMode::Missing
-        && stable
-        && (standalone.join("current").canonicalize().ok().as_deref()
-            != Some(canonical_source.as_path())
-            || std::fs::read_to_string(standalone.join("auto-update-version"))
-                .ok()
-                .as_deref()
-                == canonical_source.file_name().and_then(|name| name.to_str()));
     anyhow::ensure!(
         managed_install::package_root(home) == previous_root
             && (backend.is_some() || crate::client::probe(&daemon.socket_path).await.is_err()),
@@ -405,7 +408,7 @@ async fn prepare_from_package(
         crate::backend::windows::ensure_detached_launch(&release.join(entrypoint))?;
     }
     if mode == InstallMode::Replace && installed {
-        crate::update_policy::ensure_allowed(daemon).await?;
+        crate::update_policy::ensure_local_install_allowed(daemon).await?;
         let stopped = async {
             crate::backend::pid_update_loop_backend(daemon.backend_paths(settings))
                 .stop()
@@ -428,27 +431,25 @@ async fn prepare_from_package(
         }
         .await;
         if let Err(error) = stopped {
-            if let Err(restore_error) = async {
+            if let Err(retire_error) = async {
                 daemon
                     .current_installation()?
-                    .ensure_managed_updater(settings)
+                    .retire_managed_updaters()
                     .await
             }
             .await
             {
                 eprintln!(
-                    "warning: failed to restore the daemon updater after replacement failed: {restore_error:#}"
+                    "warning: failed to stop the daemon updater after replacement failed: {retire_error:#}"
                 );
             }
             return Err(error);
         }
     }
+    // This build only installs locally supplied packages. A source installation's
+    // latest-channel marker must not opt the daemon into official replacements.
     let marker = root.join("auto-update-version");
-    if follows_latest {
-        let temporary = tempfile::NamedTempFile::new_in(&root)?;
-        std::fs::write(temporary.path(), &name)?;
-        temporary.persist(marker)?;
-    } else if marker.exists() {
+    if marker.exists() {
         std::fs::remove_file(marker)?;
     }
     if previous_release.as_deref() != Some(release.as_path()) {

@@ -13,7 +13,7 @@ use codex_app_server_protocol::ThreadBackgroundTerminalsListResponse as ListResp
 pub(super) fn background_terminals_blocker(
     result: Result<ListResponse, TypedRequestError>,
     target: &AppServerTarget,
-    features: &codex_features::Features,
+    features: &crate::legacy_core::config::ManagedFeatures,
 ) -> Option<&'static str> {
     match result {
         Ok(response) if response.data.is_empty() => None,
@@ -25,8 +25,8 @@ pub(super) fn background_terminals_blocker(
                         && (source.message.contains("unknown variant")
                             || source.message.contains("unknown method"))) =>
         {
-            Some(if features.enabled(Feature::DaemonUpdates) {
-                "The local Codex service cannot check background terminals. Run `codex app-server daemon update`, then restart Codex."
+            Some(if features.local_daemon_install_allowed() {
+                "The local Codex service cannot check background terminals. Open /daemon to restart it or select this CLI build."
             } else {
                 "The local Codex service cannot check background terminals. Contact your administrator to update it."
             })
@@ -38,7 +38,7 @@ pub(super) fn background_terminals_blocker(
 pub(super) async fn check_background_terminals(
     app_server: &mut AppServerSession,
     target: &AppServerTarget,
-    features: &codex_features::Features,
+    features: &crate::legacy_core::config::ManagedFeatures,
     thread_ids: impl IntoIterator<Item = ThreadId>,
 ) -> Option<&'static str> {
     for thread_id in thread_ids {

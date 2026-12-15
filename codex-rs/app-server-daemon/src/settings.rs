@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::time::Duration;
 
 use anyhow::Context;
 use anyhow::Result;
@@ -29,7 +28,7 @@ impl Default for DaemonSettings {
         Self {
             remote_control_enabled: false,
             feature_overrides: BTreeMap::new(),
-            auto_update_enabled: true,
+            auto_update_enabled: default_auto_update_enabled(),
             update_interval_minutes: DEFAULT_UPDATE_INTERVAL_MINUTES,
             shutdown_grace_seconds: DEFAULT_SHUTDOWN_GRACE_SECONDS,
         }
@@ -85,7 +84,7 @@ impl Default for UpdaterSettings {
 }
 
 fn default_auto_update_enabled() -> bool {
-    true
+    codex_install_context::OFFICIAL_CODEX_UPDATES_ENABLED
 }
 
 fn default_update_interval_minutes() -> u32 {
@@ -105,24 +104,12 @@ fn validate_shutdown_grace(seconds: u32) -> Result<()> {
 }
 
 impl UpdaterSettings {
-    pub(crate) async fn load(settings_file: &Path) -> Result<Self> {
-        let settings: StoredSettings = read_settings(settings_file).await?;
-        validate_shutdown_grace(settings.shutdown_grace_seconds)?;
-        let settings = settings.updater;
-        settings.validate()?;
-        Ok(settings)
-    }
-
     pub(crate) fn validate(&self) -> Result<()> {
         ensure!(
             self.update_interval_minutes > 0,
             "update interval must be positive"
         );
         Ok(())
-    }
-
-    pub(crate) fn update_interval(&self, minute: Duration) -> Duration {
-        minute * self.update_interval_minutes
     }
 }
 
@@ -134,7 +121,8 @@ impl DaemonSettings {
         Ok(Self {
             remote_control_enabled: settings.remote_control_enabled,
             feature_overrides: settings.feature_overrides,
-            auto_update_enabled: settings.updater.auto_update_enabled,
+            auto_update_enabled: settings.updater.auto_update_enabled
+                && codex_install_context::OFFICIAL_CODEX_UPDATES_ENABLED,
             update_interval_minutes: settings.updater.update_interval_minutes,
             shutdown_grace_seconds: settings.shutdown_grace_seconds,
         })
@@ -164,6 +152,7 @@ impl DaemonSettings {
             })?;
         }
         let mut settings: Map<String, Value> = read_settings(path).await?;
+        disable_official_updates_in_map(&mut settings)?;
         settings.insert(
             "remoteControlEnabled".to_string(),
             Value::Bool(self.remote_control_enabled),
@@ -193,6 +182,37 @@ impl DaemonSettings {
     }
 }
 
+/// Caller owns daemon.lock. Preserve unrelated and forward-compatible settings.
+pub(crate) async fn disable_official_updates(path: &Path) -> Result<()> {
+    let mut settings: Map<String, Value> = read_settings(path).await?;
+    if !disable_official_updates_in_map(&mut settings)? {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).await?;
+    }
+    let temporary_path = path.with_extension("tmp");
+    fs::write(&temporary_path, serde_json::to_vec_pretty(&settings)?).await?;
+    fs::rename(&temporary_path, path).await?;
+    Ok(())
+}
+
+fn disable_official_updates_in_map(settings: &mut Map<String, Value>) -> Result<bool> {
+    if codex_install_context::OFFICIAL_CODEX_UPDATES_ENABLED {
+        return Ok(false);
+    }
+    let updater = settings
+        .entry("updater")
+        .or_insert_with(|| Value::Object(Map::new()))
+        .as_object_mut()
+        .context("daemon updater settings must be an object")?;
+    if updater.get("autoUpdateEnabled") == Some(&Value::Bool(false)) {
+        return Ok(false);
+    }
+    updater.insert("autoUpdateEnabled".to_string(), Value::Bool(false));
+    Ok(true)
+}
+
 pub(crate) async fn telemetry_tags(path: &Path) -> Result<[(&'static str, &'static str); 4]> {
     let raw: Map<String, Value> = read_settings(path).await?;
     // Validate the same snapshot used for presence checks, using the existing settings parser.
@@ -204,7 +224,9 @@ pub(crate) async fn telemetry_tags(path: &Path) -> Result<[(&'static str, &'stat
     Ok([
         (
             "auto_update",
-            if settings.updater.auto_update_enabled {
+            if settings.updater.auto_update_enabled
+                && codex_install_context::OFFICIAL_CODEX_UPDATES_ENABLED
+            {
                 "enabled"
             } else {
                 "disabled"

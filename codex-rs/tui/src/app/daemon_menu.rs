@@ -91,7 +91,7 @@ impl App {
             (DaemonUpdateSource::ThisCli, "Use this CLI build"),
         ]
         .into_iter()
-        .filter(|_| updates_allowed)
+        .filter(|(source, _)| updates_allowed && UpdateAction::Daemon(*source).is_allowed())
         .map(|(source, name)| SelectionItem {
             name: name.to_string(),
             is_disabled: unavailable.is_some(),
@@ -170,6 +170,12 @@ impl App {
     }
 
     pub(super) fn confirm_daemon_update(&mut self, source: DaemonUpdateSource) {
+        if !UpdateAction::Daemon(source).is_allowed() {
+            self.chat_widget.add_error_message(
+                codex_install_context::OFFICIAL_CODEX_UPDATES_DISABLED_MESSAGE.to_string(),
+            );
+            return;
+        }
         let Some(executable) = &self.daemon_cli_executable else {
             return;
         };

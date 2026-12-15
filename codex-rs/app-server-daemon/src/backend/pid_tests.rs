@@ -419,8 +419,6 @@ async fn legacy_start_time_mismatch_preserves_record_and_process() {
         backend.is_starting_or_running().await.map(|_| ()),
         backend.start().await.map(|_| ()),
         backend.stop().await,
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        backend.promote_legacy_identity().await,
     ] {
         assert!(
             result

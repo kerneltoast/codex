@@ -27,8 +27,17 @@ pub enum UpdateAction {
 }
 
 impl UpdateAction {
+    /// This custom build permits only an explicitly selected local CLI package
+    pub const fn is_allowed(self) -> bool {
+        codex_install_context::OFFICIAL_CODEX_UPDATES_ENABLED
+            || matches!(self, Self::Daemon(DaemonUpdateSource::ThisCli))
+    }
+
     #[cfg(any(not(debug_assertions), test))]
     pub(crate) fn from_install_context(context: &InstallContext) -> Option<Self> {
+        if !codex_install_context::OFFICIAL_CODEX_UPDATES_ENABLED {
+            return None;
+        }
         match &context.method {
             InstallMethod::Npm => Some(UpdateAction::NpmGlobalLatest),
             InstallMethod::Bun => Some(UpdateAction::BunGlobalLatest),
@@ -79,7 +88,7 @@ impl UpdateAction {
     }
 }
 
-#[cfg(not(debug_assertions))]
+#[cfg(any(not(debug_assertions), test))]
 pub fn get_update_action() -> Option<UpdateAction> {
     UpdateAction::from_install_context(InstallContext::current())
 }
@@ -197,6 +206,13 @@ pub enum DaemonUpdateSource {
 }
 
 impl DaemonUpdateSource {
+    pub(crate) async fn ensure_allowed(self) -> anyhow::Result<()> {
+        match self {
+            Self::ThisCli => codex_app_server_daemon::ensure_local_install_allowed().await,
+            Self::PublicStable => codex_app_server_daemon::ensure_updates_allowed().await,
+        }
+    }
+
     pub fn command_args(self) -> &'static [&'static str] {
         match self {
             Self::PublicStable => &["app-server", "daemon", "update"],

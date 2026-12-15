@@ -50,7 +50,7 @@ async fn executable_identity_uses_path_and_binary_contents() {
     let identity = executable_identity(&executable).await.expect("identity");
     let copy_identity = executable_identity(&copy).await.expect("copy identity");
     assert_ne!(identity, copy_identity);
-    assert!(identity.same_contents(&copy_identity));
+    assert_eq!(identity.digest, copy_identity.digest);
     std::fs::write(&executable, &bytes).expect("write executable");
     let old = executable_identity(&executable).await.expect("identity");
     bytes[100_000] ^= 1;

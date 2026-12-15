@@ -2223,13 +2223,13 @@ pub const FEATURES: &[FeatureSpec] = &[
         id: Feature::InAppUpdates,
         key: "in_app_updates",
         stage: Stage::Stable,
-        default_enabled: true,
+        default_enabled: false,
     },
     FeatureSpec {
         id: Feature::DaemonUpdates,
         key: "daemon_updates",
         stage: Stage::Stable,
-        default_enabled: true,
+        default_enabled: false,
     },
     FeatureSpec {
         id: Feature::BrowserUse,

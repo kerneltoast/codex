@@ -125,6 +125,12 @@ impl ManagedFeatures {
         self.pinned_features.get(&feature).copied()
     }
 
+    /// Only an explicit managed restriction blocks copying a local CLI package.
+    /// The default-off update feature does not control this manual operation.
+    pub fn local_daemon_install_allowed(&self) -> bool {
+        self.required_value(Feature::DaemonUpdates).unwrap_or(true)
+    }
+
     fn normalize_and_validate(&self, candidate: Features) -> ConstraintResult<Features> {
         let normalized = normalize_candidate(candidate, &self.pinned_features);
         self.value.can_set(&normalized)?;

@@ -20,6 +20,12 @@ const RESOURCES_DIRNAME: &str = "codex-resources";
 const STANDALONE_PACKAGES_DIRNAME: &str = "standalone";
 static INSTALL_CONTEXT: OnceLock<InstallContext> = OnceLock::new();
 
+/// This custom build must never replace itself with an official Codex release.
+/// This is a build policy, independent of config files, channel markers, and
+/// environment variables. Explicit copies of local custom packages remain allowed.
+pub const OFFICIAL_CODEX_UPDATES_ENABLED: bool = false;
+pub const OFFICIAL_CODEX_UPDATES_DISABLED_MESSAGE: &str = "Official Codex downloads and installation are disabled in this custom build. Use `codex app-server daemon update --from-cli` to install a local custom package.";
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StandalonePlatform {
     Unix,

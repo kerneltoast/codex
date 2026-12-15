@@ -1,4 +1,5 @@
 use super::*;
+use crate::legacy_core::config::ManagedFeatures;
 use codex_app_server_protocol::JSONRPCErrorError;
 use codex_app_server_protocol::ThreadBackgroundTerminalsListResponse;
 use pretty_assertions::assert_eq;
@@ -21,7 +22,7 @@ fn old_local_daemon_worktree_error_suggests_update() -> Result<()> {
             },
         })
     };
-    let mut features = codex_features::Features::with_defaults();
+    let features = ManagedFeatures::default();
     let message = managed_worktree_creation::background_terminals_blocker(
         missing_method(-32601, "method not found"),
         &target,
@@ -71,7 +72,14 @@ fn old_local_daemon_worktree_error_suggests_update() -> Result<()> {
         ),
         None,
     );
-    features.disable(Feature::DaemonUpdates);
+    let features = ManagedFeatures::from_configured_with_warnings(
+        features.get().clone(),
+        Some(codex_config::Sourced::new(
+            toml::from_str("daemon_updates = false")?,
+            codex_config::RequirementSource::Unknown,
+        )),
+        &mut Vec::new(),
+    )?;
     let message = managed_worktree_creation::background_terminals_blocker(
         missing_method(-32601, "method not found"),
         &target,

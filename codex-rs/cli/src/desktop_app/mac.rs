@@ -23,6 +23,7 @@ pub async fn run_mac_app_open_or_install(
         open_codex_app(&app_path, &workspace).await?;
         return Ok(());
     }
+    super::ensure_official_install_allowed()?;
     eprintln!("Desktop app not found; downloading installer...");
     let download_url = download_url_override.unwrap_or_else(|| {
         let default_url = if is_apple_silicon_mac() {
@@ -157,6 +158,7 @@ fn codex_new_thread_url(workspace: &Path) -> String {
 }
 
 async fn download_and_install_codex_to_user_applications(dmg_url: &str) -> anyhow::Result<PathBuf> {
+    super::ensure_official_install_allowed()?;
     let temp_dir = Builder::new()
         .prefix("codex-app-installer-")
         .tempdir()
@@ -195,6 +197,7 @@ async fn download_and_install_codex_to_user_applications(dmg_url: &str) -> anyho
 }
 
 async fn install_codex_app_bundle(app_in_volume: &Path) -> anyhow::Result<PathBuf> {
+    super::ensure_official_install_allowed()?;
     for applications_dir in candidate_applications_dirs()? {
         eprintln!(
             "Installing Desktop app into {applications_dir}...",
@@ -233,6 +236,7 @@ fn candidate_applications_dirs() -> anyhow::Result<Vec<PathBuf>> {
 }
 
 async fn download_dmg(url: &str, dest: &Path) -> anyhow::Result<()> {
+    super::ensure_official_install_allowed()?;
     eprintln!("Downloading installer...");
     let status = Command::new("curl")
         .arg("-fL")

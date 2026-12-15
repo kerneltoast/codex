@@ -3,6 +3,14 @@ mod mac;
 #[cfg(target_os = "windows")]
 mod windows;
 
+fn ensure_official_install_allowed() -> anyhow::Result<()> {
+    anyhow::ensure!(
+        codex_install_context::OFFICIAL_CODEX_UPDATES_ENABLED,
+        codex_install_context::OFFICIAL_CODEX_UPDATES_DISABLED_MESSAGE
+    );
+    Ok(())
+}
+
 /// Run the app install/open logic for the current OS.
 #[cfg(target_os = "macos")]
 pub async fn run_app_open_or_install(

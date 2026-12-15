@@ -10,7 +10,7 @@ use codex_features::Feature;
 
 use crate::Daemon;
 
-pub(crate) async fn allowed(daemon: &Daemon) -> Result<bool> {
+async fn local_install_allowed(daemon: &Daemon) -> Result<bool> {
     let home = daemon
         .settings_file
         .parent()
@@ -21,7 +21,15 @@ pub(crate) async fn allowed(daemon: &Daemon) -> Result<bool> {
 
 pub(crate) async fn ensure_allowed(daemon: &Daemon) -> Result<()> {
     anyhow::ensure!(
-        allowed(daemon).await?,
+        codex_install_context::OFFICIAL_CODEX_UPDATES_ENABLED,
+        codex_install_context::OFFICIAL_CODEX_UPDATES_DISABLED_MESSAGE
+    );
+    ensure_local_install_allowed(daemon).await
+}
+
+pub(crate) async fn ensure_local_install_allowed(daemon: &Daemon) -> Result<()> {
+    anyhow::ensure!(
+        local_install_allowed(daemon).await?,
         "Daemon updates are disabled by managed policy (features.daemon_updates = false)."
     );
     Ok(())
