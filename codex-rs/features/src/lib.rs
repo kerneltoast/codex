@@ -1923,7 +1923,7 @@ pub const FEATURES: &[FeatureSpec] = &[
         id: Feature::DeferMailboxPreemption,
         key: "defer_mailbox_preemption",
         stage: Stage::UnderDevelopment,
-        default_enabled: false,
+        default_enabled: true,
     },
     FeatureSpec {
         id: Feature::WakeOnAgentMessages,
