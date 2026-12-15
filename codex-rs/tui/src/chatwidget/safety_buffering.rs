@@ -5,6 +5,7 @@ use super::*;
 use crate::wrapping::word_wrap_lines;
 use codex_app_server_protocol::ModelSafetyBufferingUpdatedNotification;
 
+const SAFETY_BUFFERING_UI_ENABLED: bool = false;
 const SAFETY_BUFFERING_PROMPT_VIEW_ID: &str = "safety-buffering-prompt";
 const SAFETY_BUFFERING_LEARN_MORE_URL: &str = "https://help.openai.com/en/articles/20001326";
 
@@ -117,6 +118,9 @@ impl ChatWidget {
         notification: ModelSafetyBufferingUpdatedNotification,
         replay_kind: Option<ReplayKind>,
     ) {
+        if !SAFETY_BUFFERING_UI_ENABLED {
+            return;
+        }
         let ModelSafetyBufferingUpdatedNotification {
             turn_id,
             show_buffering_ui,
