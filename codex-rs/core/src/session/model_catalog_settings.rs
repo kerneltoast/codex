@@ -30,13 +30,34 @@ pub(super) fn normalize(settings: &mut Arc<StepSettings>, catalog: &[ModelInfo])
     else {
         return;
     };
-    let effort = settings.collaboration_mode.reasoning_effort();
-    let allowed = &model.supported_reasoning_levels;
-    if let Some(effort) = effort
-        && !allowed.is_empty()
-        && !allowed.iter().any(|preset| preset.effort == effort)
+    let mut effort = settings.collaboration_mode.reasoning_effort();
+    normalize_reasoning_effort(&mut effort, model);
+    if settings.collaboration_mode.reasoning_effort() != effort {
+        Arc::make_mut(settings)
+            .collaboration_mode
+            .settings
+            .reasoning_effort = effort;
+    }
+
+    if let Some(tier) = settings.service_tier.as_deref()
+        && matches!(tier, "priority" | "ultrafast")
+        && !model.supports_service_tier(tier)
     {
-        let replacement = effort_rank(&effort)
+        Arc::make_mut(settings).service_tier = Some(SERVICE_TIER_DEFAULT_REQUEST_VALUE.into());
+    }
+}
+
+/// Apply the model's advertised effort range without refreshing its pinned metadata
+pub(super) fn normalize_reasoning_effort(
+    selected: &mut Option<ReasoningEffort>,
+    model: &ModelInfo,
+) {
+    let allowed = &model.supported_reasoning_levels;
+    if let Some(effort) = selected.as_ref()
+        && !allowed.is_empty()
+        && !allowed.iter().any(|preset| &preset.effort == effort)
+    {
+        let replacement = effort_rank(effort)
             .and_then(|previous| {
                 allowed
                     .iter()
@@ -55,18 +76,8 @@ pub(super) fn normalize(settings: &mut Arc<StepSettings>, catalog: &[ModelInfo])
                     .filter(|default| allowed.iter().any(|preset| &preset.effort == *default))
             });
         if let Some(replacement) = replacement {
-            Arc::make_mut(settings)
-                .collaboration_mode
-                .settings
-                .reasoning_effort = Some(replacement.clone());
+            *selected = Some(replacement.clone());
         }
-    }
-
-    if let Some(tier) = settings.service_tier.as_deref()
-        && matches!(tier, "priority" | "ultrafast")
-        && !model.supports_service_tier(tier)
-    {
-        Arc::make_mut(settings).service_tier = Some(SERVICE_TIER_DEFAULT_REQUEST_VALUE.into());
     }
 }
 

@@ -130,6 +130,51 @@ impl ResolvedStepSettings {
         next
     }
 
+    /// Change only the selected effort, retaining the model and every other captured choice.
+    /// A simultaneous thread model change still belongs to the next turn; normalize its effort
+    /// against this request's pinned model instead of adopting that model's metadata.
+    pub(crate) fn with_reasoning_effort(&self, mut effort: Option<ReasoningEffort>) -> Self {
+        if effort.as_ref() == self.reasoning_effort() {
+            return self.clone();
+        }
+        super::model_catalog_settings::normalize_reasoning_effort(&mut effort, &self.model_info);
+        if let Some(selected) = effort.as_ref()
+            && !matches!(selected, ReasoningEffort::Custom(_))
+            && !self.model_info.supported_reasoning_levels.is_empty()
+            && !self
+                .model_info
+                .supported_reasoning_levels
+                .iter()
+                .any(|preset| &preset.effort == selected)
+        {
+            // The new model may offer an effort below every preset of the active model.
+            // Keep a valid active-model choice when there is no lower preset to select.
+            effort = self
+                .model_info
+                .default_reasoning_level
+                .as_ref()
+                .filter(|default| {
+                    self.model_info
+                        .supported_reasoning_levels
+                        .iter()
+                        .any(|preset| &preset.effort == *default)
+                })
+                .cloned()
+                .or_else(|| {
+                    self.model_info
+                        .supported_reasoning_levels
+                        .first()
+                        .map(|preset| preset.effort.clone())
+                });
+        }
+        let mut next = self.clone();
+        Arc::make_mut(&mut next.selected)
+            .collaboration_mode
+            .settings
+            .reasoning_effort = effort;
+        next
+    }
+
     pub(super) fn active_collaboration_mode(
         &self,
         previous: Option<&TurnContextItem>,

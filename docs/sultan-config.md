@@ -46,6 +46,11 @@ differ from the service's count. A request with more than 272,000 input tokens,
 including cached tokens, can incur long-context rates even with the default
 setting.
 
+If a normal request exceeds a known context window, Codex marks that window
+full for the next compaction check. It doesn't add a window's worth of tokens
+to the cumulative usage. A rejected summary request doesn't tell Codex how
+much of the continuing model's window is in use.
+
 ## Pro reasoning
 
 Use `model_pro_reasoning = true` or `codex -c model_pro_reasoning=true` with

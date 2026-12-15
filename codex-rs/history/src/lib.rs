@@ -548,8 +548,10 @@ impl RolloutItem {
 }
 
 /// Host-only data saved with a rollout event to support recovery.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct RolloutEventMetadata {
+    /// Last item covered by the context count, or zero for an empty prefix
+    pub usage_through_sequence: Option<u64>,
     /// Exact audio file identities rejected by the provider for the failed turn.
     pub rejected_audio_file_ids: Vec<String>,
 }

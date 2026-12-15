@@ -13,6 +13,8 @@
 
 #[path = "history_rejected_audio.rs"]
 pub(crate) mod rejected_audio;
+#[path = "history_usage.rs"]
+mod usage;
 #[path = "history_user_authorization.rs"]
 mod user_authorization;
 
@@ -140,6 +142,9 @@ pub(crate) struct ContextManager {
     review_budgeting: ContextBudgeting,
     /// Host facts independent of the model window; snapshots share immutable state.
     retained_context: Arc<RetainedContext>,
+    /// Audio recovery changes the projection without starting a new window.
+    /// Keep rejections across those changes, not across history replacement.
+    quotes_since: Option<u64>,
     /// File IDs rejected by Responses. Retained history stays append-only; only
     /// request projections omit these references.
     rejected_audio_file_ids: Arc<BTreeSet<String>>,
@@ -157,6 +162,8 @@ pub(crate) struct ContextManager {
     /// Process-unique so resumed roots cannot match a worker's cached assistant evidence.
     guardian_review_context_revision: u64,
     token_info: Option<TokenUsageInfo>,
+    /// Only a locally computed prefix has a known cost for each quotation
+    estimated_prefix: bool,
     /// History items at this index and later are estimated on top of the saved token count.
     /// Failed responses preserve this index. It is not saved in rollouts.
     last_server_reported_usage_item_count: usize,
@@ -448,6 +455,7 @@ impl ContextManager {
             review_history: None,
             review_budgeting: ContextBudgeting::Fixed,
             retained_context: Arc::new(RetainedContext::new(retention)),
+            quotes_since: Some(0),
             rejected_audio_file_ids: Arc::default(),
             file_audio_durations: Arc::default(),
             guardian_review_mode: GuardianContextMode::ThreadOwned,
@@ -459,6 +467,7 @@ impl ContextManager {
             user_message_revision: 0,
             guardian_review_context_revision: next_guardian_review_context_revision(),
             token_info: None,
+            estimated_prefix: false,
             last_server_reported_usage_item_count: 0,
             last_model_output_item_count: None,
             reference_context_item: None,
@@ -697,7 +706,12 @@ impl ContextManager {
     }
 
     pub(crate) fn set_token_info(&mut self, info: Option<TokenUsageInfo>) {
-        self.token_info = info;
+        self.set_token_info_with_boundary(info, self.last_server_reported_usage_item_count);
+    }
+
+    pub(crate) fn set_estimated_token_info(&mut self, info: TokenUsageInfo, count: usize) {
+        self.set_token_info_with_boundary(Some(info), count);
+        self.estimated_prefix = true;
     }
 
     /// Install a context count together with the history it covers.
@@ -706,6 +720,7 @@ impl ContextManager {
         info: Option<TokenUsageInfo>,
         covered_item_count: usize,
     ) {
+        self.estimated_prefix = false;
         self.last_server_reported_usage_item_count = covered_item_count;
         self.token_info = info;
     }
@@ -779,6 +794,11 @@ impl ContextManager {
     }
 
     pub(crate) fn set_token_usage_full(&mut self, context_window: i64) {
+        self.reject_user_quotes(self.history_version());
+        // The full-window marker covers the current input. Don't add the tail
+        // again or advance the separate sampling acknowledgement.
+        self.last_server_reported_usage_item_count = self.items.len();
+        self.estimated_prefix = false;
         match &mut self.token_info {
             Some(info) => info.fill_to_context_window(context_window),
             None => {
@@ -1080,26 +1100,37 @@ impl ContextManager {
         &self,
         base_instructions: &BaseInstructions,
     ) -> Option<i64> {
-        // Incremental windows supply instructions through history, including an empty base.
-        let has_recorded_instructions = self.has_tool_declarations()
-            || self
-                .raw_items()
-                .any(|item| BaseInstructionsFragment::text_from_item(item).is_some());
+        Some(self.estimate_prefix_tokens(self.items.len(), &base_instructions.text))
+    }
+
+    pub(crate) fn estimate_prefix_tokens(&self, len: usize, base_instructions: &str) -> i64 {
+        let prefix = &self.items[..len];
+        // Incremental windows supply instructions through history, including an empty base
+        let has_recorded_instructions = prefix.iter().any(|entry| {
+            matches!(entry.item, ResponseItem::AdditionalTools { .. })
+                || BaseInstructionsFragment::text_from_item(&entry.item).is_some()
+        });
         let base_tokens = if has_recorded_instructions {
             0
         } else {
-            i64::try_from(approx_token_count(&base_instructions.text)).unwrap_or(i64::MAX)
+            i64::try_from(approx_token_count(base_instructions)).unwrap_or(i64::MAX)
         };
 
-        let items_tokens = self
-            .items
+        prefix
             .iter()
             .map(|envelope| {
                 estimate_item_token_count_with_audio(&envelope.item, &self.file_audio_durations)
             })
-            .fold(0i64, i64::saturating_add);
+            .fold(base_tokens, i64::saturating_add)
+    }
 
-        Some(base_tokens.saturating_add(items_tokens))
+    pub(crate) fn reject_user_quotes(&mut self, version: u64) {
+        if self
+            .quotes_since
+            .is_some_and(|start| start <= version && version <= self.history_version)
+        {
+            self.quotes_since = None;
+        }
     }
 
     pub(crate) fn remove_first_item(&mut self) {
@@ -1139,6 +1170,7 @@ impl ContextManager {
         self.items = Arc::new(items);
         self.reset_last_usage_boundary();
         self.history_version = self.history_version.saturating_add(1);
+        self.quotes_since = Some(self.history_version);
         self.reset_version = self.history_version;
         self.world_state_baseline = None;
         self.guardian_evidence_changes.notify();
@@ -1181,7 +1213,17 @@ impl ContextManager {
         }
         self.items = Arc::new(items);
         self.reset_last_usage_boundary();
+
+        // A late settlement can publish a status update before the new window
+        // has been counted. Keep the spending total, but don't pair the old
+        // measurement with an item sequence from the replacement.
+        self.last_server_reported_usage_item_count = 0;
+        if let Some(info) = &mut self.token_info {
+            info.last_token_usage = TokenUsage::default();
+            info.last_usage_includes_reasoning = None;
+        }
         self.history_version = self.history_version.saturating_add(1);
+        self.quotes_since = Some(self.history_version);
         if promoted {
             self.reset_version = self.history_version;
         }
@@ -1345,6 +1387,7 @@ impl ContextManager {
 
     /// Align the context count after history changes or buffered model output is committed.
     pub(crate) fn reset_last_usage_boundary(&mut self) {
+        self.estimated_prefix = false;
         self.last_model_output_item_count = self
             .items
             .iter()

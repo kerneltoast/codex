@@ -391,7 +391,6 @@ async fn run_compact_task_inner_impl(
                     retry_state = ResponsesStreamRetryState::default();
                     continue;
                 }
-                sess.set_total_tokens_full(turn_context.as_ref()).await;
                 return Err(e);
             }
             Err(e) => {
@@ -900,6 +899,7 @@ async fn drain_to_completed(
     phase: CompactionPhase,
 ) -> CodexResult<CompactionResponse> {
     let turn_context = step_context.turn.as_ref();
+    let settings = step_context.compaction_settings();
     let mut includes_reasoning = turn_context.model_info().use_responses_lite;
     let cancellation = &step_context.turn_cancellation;
     let mut stream = request
@@ -996,7 +996,7 @@ async fn drain_to_completed(
                 if let CodexErrorDetails::ResponseIncomplete(incomplete) = e.details() {
                     sess.record_incomplete_response_usage(
                         turn_context,
-                        /*sampling_settings*/ None,
+                        Some(&settings),
                         incomplete,
                         hook_output,
                     )

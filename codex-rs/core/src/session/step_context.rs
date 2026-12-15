@@ -97,6 +97,13 @@ impl StepContext {
         self.hook_rewrote_input = true;
     }
 
+    /// Foreground compaction retains its established model while using this request's effort
+    pub(crate) fn compaction_settings(&self) -> ResolvedStepSettings {
+        self.turn
+            .initial_settings
+            .with_reasoning_effort(self.settings.reasoning_effort().cloned())
+    }
+
     /// Feature that selects the tool layout of new windows on this route.
     pub(crate) fn incremental_tools_feature(&self) -> Option<Feature> {
         if self.settings.model_info.use_responses_lite {

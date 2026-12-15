@@ -1,3 +1,4 @@
+mod api_cost;
 pub(crate) mod startup;
 
 use crate::McpRefreshReason;
@@ -2065,14 +2066,8 @@ impl Session {
                     .await;
                 }
 
-                // Seed usage info from the recorded rollout so UIs can show token counts
-                // immediately on resume/fork.
-                if let Some(info) = Self::last_token_info_from_rollout(&rollout_items) {
-                    let mut state = self.state.lock().await;
-                    state.set_token_info(Some(info));
-                }
-                self.state.lock().await.latest_token_usage_record =
-                    Self::last_token_usage_record_from_rollout(&rollout_items);
+                self.restore_token_usage(&turn_context, &rollout_items)
+                    .await;
 
                 let thread_id = self.thread_id();
                 let current_settings = self.thread_settings_snapshot().await;
@@ -2111,14 +2106,8 @@ impl Session {
                 self.apply_rollout_reconstruction(&turn_context, &rollout_items)
                     .await;
 
-                // Seed usage info from the recorded rollout so UIs can show token counts
-                // immediately on resume/fork.
-                if let Some(info) = Self::last_token_info_from_rollout(&rollout_items) {
-                    let mut state = self.state.lock().await;
-                    state.set_token_info(Some(info));
-                }
-                self.state.lock().await.latest_token_usage_record =
-                    Self::last_token_usage_record_from_rollout(&rollout_items);
+                self.restore_token_usage(&turn_context, &rollout_items)
+                    .await;
 
                 let thread_settings_applied =
                     RolloutItem::EventMsg(thread_settings::applied_event(self).await);
@@ -2344,16 +2333,6 @@ impl Session {
 
         let mut state = self.state.lock().await;
         state.set_auto_compact_window_estimated_prefill(tokens);
-    }
-
-    fn last_token_info_from_rollout(rollout_items: &[RolloutItem]) -> Option<TokenUsageInfo> {
-        rollout_items.iter().rev().find_map(|item| match item {
-            RolloutItem::EventMsg {
-                event: EventMsg::TokenCount(ev),
-                ..
-            } => ev.info.clone(),
-            _ => None,
-        })
     }
 
     fn last_token_usage_record_from_rollout(
@@ -2989,6 +2968,15 @@ impl Session {
 
     /// Persist the event to rollout and send it to clients.
     pub(crate) async fn send_event(&self, turn_context: &TurnContext, msg: EventMsg) {
+        self.send_event_with_metadata(turn_context, msg, None).await;
+    }
+
+    async fn send_event_with_metadata(
+        &self,
+        turn_context: &TurnContext,
+        msg: EventMsg,
+        metadata: Option<RolloutEventMetadata>,
+    ) {
         crate::agent::turn_metrics::record_terminal_event(turn_context, &msg);
         if let Some((item_id, started_at_ms)) = msg.guardian_command_start() {
             // The client can see the command before execution. Keep its first start
@@ -3010,9 +2998,10 @@ impl Session {
                 .extend_rejected_audio_file_ids(file_ids.iter().cloned());
             Some(RolloutEventMetadata {
                 rejected_audio_file_ids: file_ids,
+                ..Default::default()
             })
         } else {
-            None
+            metadata
         };
         if let EventMsg::Error(error) = &msg
             && error
@@ -6601,6 +6590,7 @@ impl Session {
         context: TokenUsageContext,
     ) -> CodexResult<()> {
         let token_info = if let Some(token_usage) = usage.provider.as_ref() {
+            let model_context_window = settings.model_info.usable_context_window();
             let token_info = {
                 let mut state = self.state.lock().await;
                 match context {
@@ -6622,24 +6612,11 @@ impl Session {
                         }
                         state.token_info()
                     }
-                    TokenUsageContext::SpendingOnly => {
-                        let mut info = state.token_info().unwrap_or(TokenUsageInfo {
-                            total_token_usage: TokenUsage::default(),
-                            last_usage_includes_reasoning: None,
-                            last_token_usage: TokenUsage::default(),
-                            model_context_window: turn_context.model_context_window(),
-                        });
-                        info.total_token_usage.add_assign(token_usage);
-                        state.set_token_info(Some(info.clone()));
-
-                        // Contributors receive the reported usage; stored context stays unchanged.
-                        info.last_token_usage = token_usage.clone();
-                        info.last_usage_includes_reasoning = None;
-                        info.model_context_window = turn_context
-                            .model_context_window()
-                            .or(info.model_context_window);
-                        Some(info)
-                    }
+                    TokenUsageContext::SpendingOnly => Some(
+                        state
+                            .history
+                            .record_spending_only(token_usage, model_context_window),
+                    ),
                 }
             };
             let turn_state = self
@@ -6710,7 +6687,7 @@ impl Session {
             info.last_usage_includes_reasoning = Some(true);
             state
                 .history
-                .set_token_info_with_boundary(Some(info), history.raw_items().len());
+                .set_estimated_token_info(info, history.raw_items().len());
         }
         self.set_auto_compact_window_estimated_prefill_for_scope(
             turn_context,
@@ -6750,20 +6727,35 @@ impl Session {
     }
 
     pub(crate) async fn send_token_count_event(&self, turn_context: &TurnContext) {
-        let (info, rate_limits) = {
+        // A background publisher could otherwise append an older snapshot after
+        // a checkpoint or a newer count. Order capture through append and
+        // enqueue with the writers, without holding session state over I/O.
+        // Token counts use the unbounded session event channel.
+        let _checkpoint = thread_settings::acquire_persistence_lock(self).await;
+        let (event, metadata) = {
             let state = self.state.lock().await;
-            state.token_info_and_rate_limits()
+            let (info, rate_limits) = state.token_info_and_rate_limits();
+            // A discarded response can cost as much as the last sample. Save
+            // the measured prefix with the count before another sample moves
+            // the boundary.
+            let metadata = info.as_ref().map(|_| RolloutEventMetadata {
+                usage_through_sequence: state.history.usage_through_sequence(),
+                ..Default::default()
+            });
+            (
+                EventMsg::TokenCount(TokenCountEvent { info, rate_limits }),
+                metadata,
+            )
         };
-        let event = EventMsg::TokenCount(TokenCountEvent { info, rate_limits });
-        self.send_event(turn_context, event).await;
+        self.send_event_with_metadata(turn_context, event, metadata)
+            .await;
     }
 
-    pub(crate) async fn set_total_tokens_full(&self, turn_context: &TurnContext) {
-        if let Some(context_window) = turn_context.model_context_window() {
-            let mut state = self.state.lock().await;
-            state.set_token_usage_full(context_window);
+    pub(crate) async fn mark_context_window_full(&self, step: &StepContext) {
+        if let Some(context_window) = step.settings.model_info.usable_context_window() {
+            self.state.lock().await.set_token_usage_full(context_window);
         }
-        self.send_token_count_event(turn_context).await;
+        self.send_token_count_event(&step.turn).await;
     }
 
     pub(crate) async fn record_response_item_and_emit_turn_item(

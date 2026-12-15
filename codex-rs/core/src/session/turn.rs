@@ -2488,7 +2488,7 @@ async fn run_sampling_request(
             }
             Err(err) => match err.details() {
                 CodexErrorDetails::ContextWindowExceeded => {
-                    sess.set_total_tokens_full(&turn_context).await;
+                    sess.mark_context_window_full(&step_context).await;
                     return Err(err);
                 }
                 CodexErrorDetails::UsageLimitReached(UsageLimitReachedError {
