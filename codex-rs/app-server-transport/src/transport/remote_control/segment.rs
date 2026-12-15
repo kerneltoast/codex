@@ -6,6 +6,7 @@ use super::protocol::ServerEvent;
 use super::protocol::StreamId;
 use crate::outgoing_message::OutgoingMessage;
 use crate::transport::response_serialization_error;
+use crate::transport::response_too_large_error;
 use base64::DecodeSliceError;
 use base64::Engine;
 use codex_app_server_protocol::JSONRPCMessage;
@@ -301,123 +302,139 @@ impl ClientSegmentMetadata {
 pub(super) fn split_server_envelope_for_transport(
     envelope: ServerEnvelope,
 ) -> io::Result<Vec<ServerEnvelope>> {
-    if !matches!(envelope.event, ServerEvent::ServerMessage { .. }) {
-        return Ok(vec![envelope]);
-    }
+    split_server_message(envelope, REMOTE_CONTROL_REASSEMBLED_MAX_BYTES)
+}
 
-    let envelope_size_bytes = match serialized_len(&envelope) {
-        Ok(envelope_size_bytes) => envelope_size_bytes,
-        Err(err) => {
-            let ServerEvent::ServerMessage { message } = envelope.event else {
-                unreachable!("server message variant checked above");
-            };
-            let OutgoingMessage::Response(response) = *message else {
-                return Err(err);
-            };
-            return Ok(vec![ServerEnvelope {
-                event: ServerEvent::ServerMessage {
-                    message: Box::new(response_serialization_error(response.id, err)),
-                },
-                client_id: envelope.client_id,
-                stream_id: envelope.stream_id,
-                seq_id: envelope.seq_id,
-            }]);
-        }
-    };
-    if envelope_size_bytes <= REMOTE_CONTROL_SEGMENT_MAX_BYTES {
-        return Ok(vec![envelope]);
-    }
-
-    let ServerEvent::ServerMessage { message } = envelope.event.clone() else {
-        unreachable!("server message variant checked above");
-    };
-    let raw = serde_json::to_vec(message.as_ref()).map_err(io::Error::other)?;
-    let message_size_bytes = raw.len();
-    if message_size_bytes > REMOTE_CONTROL_REASSEMBLED_MAX_BYTES {
-        warn!("dropping remote-control server envelope that exceeds reassembled size limit");
-        return Ok(Vec::new());
-    }
-
-    let minimal_segment_count =
-        usize::min(message_size_bytes.max(1), REMOTE_CONTROL_SEGMENT_COUNT_MAX);
-    let minimal_chunk = &raw[..usize::min(raw.len(), 1)];
-    if serialized_chunk_len(
-        &envelope,
-        /*segment_id*/ 0,
-        minimal_segment_count,
-        message_size_bytes,
-        minimal_chunk,
-    )? > REMOTE_CONTROL_SEGMENT_MAX_BYTES
-    {
-        warn!("dropping remote-control server envelope that cannot fit within segment size limit");
-        return Ok(Vec::new());
-    }
-
-    let mut segment_count = usize::max(
-        2,
-        message_size_bytes.div_ceil(REMOTE_CONTROL_SEGMENT_TARGET_BYTES),
-    );
+fn split_server_message(
+    envelope: ServerEnvelope,
+    reassembled_limit: usize,
+) -> io::Result<Vec<ServerEnvelope>> {
+    let mut envelope = envelope;
+    let mut replaced = false;
     loop {
-        let chunk_size = usize::max(1, message_size_bytes.div_ceil(segment_count));
-        segment_count = message_size_bytes.div_ceil(chunk_size);
-        let segments_fit = raw
-            .chunks(chunk_size)
-            .enumerate()
-            .all(|(segment_id, chunk)| {
-                serialized_chunk_len(
-                    &envelope,
-                    segment_id,
-                    segment_count,
-                    message_size_bytes,
-                    chunk,
-                )
-                .is_ok_and(|size| size <= REMOTE_CONTROL_SEGMENT_MAX_BYTES)
-            });
-        if segments_fit {
-            return raw
-                .chunks(chunk_size)
-                .enumerate()
-                .map(|(segment_id, chunk)| {
-                    build_chunk_envelope(
-                        &envelope,
-                        segment_id,
-                        segment_count,
-                        message_size_bytes,
-                        chunk,
-                    )
-                })
-                .collect();
-        }
-        if chunk_size == 1 {
-            warn!(
-                "dropping remote-control server envelope that cannot fit within segment size limit"
-            );
-            return Ok(Vec::new());
-        }
-        let next_segment_count = segment_count + 1;
-        let next_chunk_size = usize::max(1, message_size_bytes.div_ceil(next_segment_count));
-        segment_count = if next_chunk_size == chunk_size {
-            message_size_bytes
-        } else {
-            next_segment_count
+        let ServerEvent::ServerMessage { message } = &envelope.event else {
+            return Ok(vec![envelope]);
         };
+        let reply = match serialized_len(&envelope) {
+            Ok(size) if size <= REMOTE_CONTROL_SEGMENT_MAX_BYTES => return Ok(vec![envelope]),
+            Ok(frame_size) => {
+                // Count a potentially oversized reply before allocating a
+                // second copy of the entire payload just to reject it.
+                let size = if frame_size > reassembled_limit {
+                    serialized_len(message)?
+                } else {
+                    frame_size
+                };
+                let message_size_bytes = if size <= reassembled_limit {
+                    let raw = serde_json::to_vec(message).map_err(io::Error::other)?;
+                    if let Some(chunks) = plan_chunks(&envelope, raw.len())? {
+                        let count = chunks.len();
+                        return chunks
+                            .into_iter()
+                            .enumerate()
+                            .map(|(id, range)| {
+                                build_chunk_envelope(&envelope, id, count, raw.len(), &raw[range])
+                            })
+                            .collect();
+                    }
+                    raw.len()
+                } else {
+                    size
+                };
+                if replaced {
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidData,
+                        "remote-control error reply exceeds transport limits",
+                    ));
+                }
+                let ServerEvent::ServerMessage { message } = envelope.event else {
+                    unreachable!()
+                };
+                let request_id = match *message {
+                    OutgoingMessage::Response(response) => response.id,
+                    OutgoingMessage::Error(error) => error.id,
+                    OutgoingMessage::AppServerNotification(_) | OutgoingMessage::Request(_) => {
+                        warn!(
+                            message_size_bytes,
+                            "dropping oversized remote-control server message"
+                        );
+                        return Ok(Vec::new());
+                    }
+                };
+                warn!(
+                    message_size_bytes,
+                    "answering oversized remote-control reply with an error"
+                );
+                let mut reply =
+                    response_too_large_error(request_id, message_size_bytes, reassembled_limit);
+                // A route can leave room for a short error but not the byte
+                // counts. Its capacity also depends on the number of digits in
+                // the message size, so there's no fixed limit to report when
+                // only the route prevents delivery.
+                if (message_size_bytes <= reassembled_limit
+                    || frame_size - message_size_bytes + serialized_len(&reply)?
+                        > REMOTE_CONTROL_SEGMENT_MAX_BYTES)
+                    && let OutgoingMessage::Error(error) = &mut reply
+                {
+                    error.error.message = "too large".to_owned();
+                }
+                reply
+            }
+            Err(err) => {
+                let OutgoingMessage::Response(response) = message.as_ref() else {
+                    return Err(err);
+                };
+                response_serialization_error(response.id.clone(), err)
+            }
+        };
+        // The original request ID and route can make even an error reply span
+        // several frames. Apply the same limits to the substitute.
+        envelope.event = ServerEvent::ServerMessage {
+            message: Box::new(reply),
+        };
+        replaced = true;
     }
 }
 
-fn serialized_chunk_len(
+fn plan_chunks(
     envelope: &ServerEnvelope,
-    segment_id: usize,
-    segment_count: usize,
-    message_size_bytes: usize,
-    chunk: &[u8],
-) -> io::Result<usize> {
-    serialized_len(&build_chunk_envelope(
-        envelope,
-        segment_id,
-        segment_count,
-        message_size_bytes,
-        chunk,
-    )?)
+    size: usize,
+) -> io::Result<Option<Vec<std::ops::Range<usize>>>> {
+    // The route can take up most of the frame. Once we've counted the empty
+    // frame, only the two decimal fields and base64 payload vary. Base64 needs
+    // four unescaped JSON bytes per three input bytes.
+    let empty = build_chunk_envelope(envelope, 0, 1, size, &[])?;
+    let room = REMOTE_CONTROL_SEGMENT_MAX_BYTES.saturating_sub(serialized_len(&empty)?);
+    let target = size.div_ceil(REMOTE_CONTROL_SEGMENT_TARGET_BYTES).max(2);
+    for digits in 0..=REMOTE_CONTROL_SEGMENT_COUNT_MAX.ilog10() {
+        let last = (10usize.pow(digits + 1) - 1).min(REMOTE_CONTROL_SEGMENT_COUNT_MAX);
+        // A wider count takes a byte from _every_ frame. Recompute the capacity
+        // for each width rather than serializing the same route and encoding
+        // the entire message for every proposed split.
+        let capacity = |id: usize| {
+            let extra = digits + id.max(1).ilog10();
+            room.saturating_sub(extra as usize) / 4 * 3
+        };
+        let mut total = 0;
+        for count in 1..=last {
+            total += capacity(count - 1);
+            if count < target || total < size {
+                continue;
+            }
+            // Fill the earliest frames first. The next frame can't hold more
+            // than the current one.
+            let mut end = size;
+            let mut chunks = Vec::with_capacity(count);
+            for id in (0..count).rev() {
+                let start = end - capacity(id).min(end.div_ceil(id + 1));
+                chunks.push(start..end);
+                end = start;
+            }
+            chunks.reverse();
+            return Ok(Some(chunks));
+        }
+    }
+    Ok(None)
 }
 
 #[derive(Default)]

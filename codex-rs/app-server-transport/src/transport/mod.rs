@@ -287,6 +287,23 @@ fn response_serialization_error(
     })
 }
 
+fn response_too_large_error(
+    request_id: RequestId,
+    size_bytes: usize,
+    limit_bytes: usize,
+) -> OutgoingMessage {
+    OutgoingMessage::Error(OutgoingError {
+        id: request_id,
+        error: JSONRPCErrorError {
+            code: INTERNAL_ERROR_CODE,
+            message: format!(
+                "response is too large to send ({size_bytes} bytes, limit {limit_bytes} bytes)"
+            ),
+            data: None,
+        },
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
