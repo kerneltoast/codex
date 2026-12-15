@@ -468,6 +468,7 @@ enum HttpFallback {
 #[derive(Debug, Default)]
 struct WebsocketSession {
     connection: Option<ApiWebSocketConnection>,
+    connected_at: Option<Instant>,
     session_attribution_route_allowed: bool,
     // Outer None means no successful handshake yet. The inner revision is optional for
     // providers without managed auth. Keep it across resets so retries compare to the last socket.
@@ -628,6 +629,16 @@ fn response_items_equal_ignoring_internal_metadata(
 }
 
 impl WebsocketSession {
+    fn age_requires_refresh(&self) -> bool {
+        // The service can close a socket at one hour even while a response is
+        // streaming. Leave five minutes for a new ordinary request; compaction
+        // already starts with a fresh socket. This is a boundary-only margin,
+        // not a guarantee for a response that itself takes more than five minutes.
+        const REUSE_AGE_LIMIT: Duration = Duration::from_secs(55 * 60);
+        self.connected_at
+            .is_some_and(|connected_at| connected_at.elapsed() >= REUSE_AGE_LIMIT)
+    }
+
     fn reset(&mut self, reason: Option<&'static str>) {
         // Per-socket backend metrics call a resend after reconnect "initial".
         // Retain the loss reason across reconnects/turns until the next send.
@@ -2178,6 +2189,9 @@ impl ModelClientSession {
                 Some("other")
             }
             Some(conn) if conn.is_closed().await => Some("connection_closed"),
+            Some(_) if self.websocket_session.age_requires_refresh() => {
+                Some("connection_age_limit")
+            }
             Some(_) | None => None,
         };
         let needs_new = self.websocket_session.connection.is_none() || reset_reason.is_some();
@@ -2209,6 +2223,11 @@ impl ModelClientSession {
                 return Ok(None);
             }
             headers.extend(responses_headers.clone());
+            headers.extend(build_responses_headers(
+                None,
+                self.client.usage_attribution_policy,
+                Some(&self.turn_state.token),
+            ));
             let provider_base_url = api_provider.base_url.clone();
             let result = self
                 .client
@@ -2242,6 +2261,7 @@ impl ModelClientSession {
             self.websocket_session.session_attribution_route_allowed = new_conn.uses_url_host()
                 && allows_tls_websocket_session_attribution(&provider_base_url);
             self.websocket_session.connection = Some(new_conn);
+            self.websocket_session.connected_at = Some(Instant::now());
             self.websocket_session.last_connected_auth_revision = Some(auth_revision);
             self.websocket_session.parent_routing_affinity = parent_routing_affinity;
             self.websocket_session.responses_headers = responses_headers.clone();
@@ -2562,6 +2582,17 @@ impl ModelClientSession {
         request_trace: Option<W3cTraceContext>,
         inference_trace: &InferenceTraceContext,
     ) -> Result<WebsocketStreamOutcome> {
+        if !warmup
+            && matches!(
+                responses_metadata.request_kind,
+                Some(CodexResponsesRequestKind::Compaction(_))
+            )
+        {
+            // A long summary must not inherit the remaining lifetime of an ordinary
+            // request's socket. Reset the socket and its incremental continuation,
+            // while preserving this turn's routing token and the prompt cache key.
+            self.websocket_session.reset(Some("compaction_refresh"));
+        }
         let after_prewarm = !warmup && self.websocket_session.last_response_from_untraced_warmup;
         let provider = Arc::clone(&self.client.state.provider);
         let auth_manager = provider.auth_manager();
@@ -2989,10 +3020,11 @@ impl ModelClientSession {
         websocket_telemetry
     }
 
-    /// Whether a previous request prepared a connection that is not known to be closed.
+    /// Whether a previous request prepared a connection that is still reusable.
     /// The next request still validates provider, auth, and headers before reuse.
     pub(crate) async fn is_websocket_prewarmed(&self) -> bool {
-        if self.websocket_session.last_request.is_some()
+        if !self.websocket_session.age_requires_refresh()
+            && self.websocket_session.last_request.is_some()
             && let Some(connection) = self.websocket_session.connection.as_ref()
             && self.is_websocket_generation_active()
         {
