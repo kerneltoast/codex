@@ -763,7 +763,10 @@ impl Session {
             ));
         }
         let model_info = models_manager
-            .get_model_info(model.as_str(), &config.to_models_manager_config())
+            .get_model_info(
+                model.as_str(),
+                &config.models_manager_config_for_session(session_source),
+            )
             .await;
         Ok((model, model_info))
     }
@@ -1232,7 +1235,9 @@ impl Session {
                 approvals_reviewer: config.approvals_reviewer,
             }),
             environments: environment_selections.clone(),
-            model_info_overrides: config.to_models_manager_config().into(),
+            model_info_overrides: config
+                .models_manager_config_for_session(&session_source)
+                .into(),
             developer_instructions: config.developer_instructions.clone(),
             base_instructions,
             permission_profile_state: session_permission_profile_state_from_config(&config)?,
@@ -4944,7 +4949,11 @@ impl Session {
                 .or_cancel(cancellation_token)
                 .await?;
             let state = self.state.lock().or_cancel(cancellation_token).await?;
-            let settings = turn_context.next_step_settings.load_full();
+            let mut settings = turn_context.next_step_settings.load_full();
+            let model = turn_context.model_for_current_auth(&settings);
+            if !Arc::ptr_eq(&model, &settings.model_info) {
+                Arc::make_mut(&mut settings).model_info = model;
+            }
             crate::agent::child_config::check_subagent_dispatch(
                 &turn_context.session_source,
                 state.session_configuration.thread_source.as_ref(),
@@ -4972,9 +4981,10 @@ impl Session {
             if settings.selected().service_tier != root_service_tier {
                 let mut selected = settings.selected().clone();
                 selected.service_tier = root_service_tier;
-                let mut inherited_settings = ResolvedStepSettings::new(
+                let mut inherited_settings = ResolvedStepSettings::with_pinned_window(
                     Arc::new(selected),
                     Arc::clone(&settings.model_info),
+                    settings.pinned_window,
                     &self.features,
                 );
                 inherited_settings.mcp_approvals_reviewer_override =

@@ -3,6 +3,7 @@ use super::turn_context::TurnContext;
 use crate::config::Config;
 use codex_protocol::config_types::AutoCompactTokenLimitScope;
 use codex_protocol::openai_models::ModelInfo;
+use std::sync::Arc;
 
 #[derive(Debug)]
 pub(crate) struct ContextWindowTokenStatus {
@@ -27,10 +28,26 @@ pub(crate) async fn context_window_token_status(
     sess: &Session,
     turn_context: &TurnContext,
 ) -> ContextWindowTokenStatus {
+    let explicit_auto_compact_limit = turn_context
+        .config
+        .auto_compact_token_limit_for_session(&turn_context.session_source);
+    let next_model = turn_context.capture_current_model_info();
+    if !Arc::ptr_eq(&next_model, turn_context.model_info()) {
+        // A live turn model switch changes the window and token budget for the next request
+        return context_window_token_status_for_model(
+            sess,
+            &turn_context.config,
+            Some(turn_context),
+            &next_model,
+            explicit_auto_compact_limit,
+        )
+        .await;
+    }
     context_window_token_status_with_config(
         sess,
         turn_context.config.as_ref(),
         turn_context.model_info().as_ref(),
+        explicit_auto_compact_limit,
     )
     .await
 }
@@ -40,9 +57,16 @@ pub(crate) async fn context_window_token_status_for_model(
     config: &Config,
     actor_turn: Option<&TurnContext>,
     model_info: &ModelInfo,
+    explicit_auto_compact_limit: Option<i64>,
 ) -> ContextWindowTokenStatus {
     let Some(actor_turn) = actor_turn else {
-        return context_window_token_status_with_config(sess, config, model_info).await;
+        return context_window_token_status_with_config(
+            sess,
+            config,
+            model_info,
+            explicit_auto_compact_limit,
+        )
+        .await;
     };
     let mut config = config.clone();
     config.token_budget = super::token_budget::resolve_token_budget(
@@ -50,13 +74,15 @@ pub(crate) async fn context_window_token_status_for_model(
         actor_turn.use_model_token_budget_defaults,
         model_info,
     );
-    context_window_token_status_with_config(sess, &config, model_info).await
+    context_window_token_status_with_config(sess, &config, model_info, explicit_auto_compact_limit)
+        .await
 }
 
 async fn context_window_token_status_with_config(
     sess: &Session,
     config: &Config,
     model_info: &ModelInfo,
+    explicit_auto_compact_limit: Option<i64>,
 ) -> ContextWindowTokenStatus {
     let active_context_tokens = sess.get_total_token_usage().await;
 
@@ -72,9 +98,8 @@ async fn context_window_token_status_with_config(
                 let window = sess.auto_compact_window_snapshot().await;
                 let baseline = window.prefill_input_tokens.unwrap_or(active_context_tokens);
 
-                let scope_limit = config
-                    .model_auto_compact_token_limit
-                    .or_else(|| model_info.auto_compact_token_limit());
+                let scope_limit =
+                    explicit_auto_compact_limit.or_else(|| model_info.auto_compact_token_limit());
                 (
                     active_context_tokens.saturating_sub(baseline),
                     scope_limit,
@@ -84,9 +109,7 @@ async fn context_window_token_status_with_config(
         };
 
     // The model's full context window is a hard cap, independent of the auto-compaction scope.
-    let full_context_window_limit = model_info.resolved_context_window().map(|context_window| {
-        context_window.saturating_mul(model_info.effective_context_window_percent) / 100
-    });
+    let full_context_window_limit = model_info.usable_context_window();
 
     // Report remaining tokens against the base (unbuffered) window, capped by the full context.
     let base_window_tokens_remaining = [

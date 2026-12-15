@@ -805,6 +805,10 @@
         "analytics": {
           "$ref": "#/definitions/AnalyticsConfigToml"
         },
+        "api_long_context": {
+          "description": "Allow API-key context windows above 272,000 tokens. Defaults to false.",
+          "type": "boolean"
+        },
         "approval_policy": {
           "$ref": "#/definitions/AskForApproval"
         },
@@ -8369,6 +8373,10 @@
       ],
       "description": "When `enabled` is `false`, disables OpenAI analytics across Codex product surfaces on this machine. Custom OTLP metrics exporters are controlled by `otel.metrics_exporter`. When unset, the default depends on the client."
     },
+    "api_long_context": {
+      "description": "Allow API-key sessions to select a context window larger than 272,000 tokens. Defaults to false, capping the window before normal headroom and compaction limits.",
+      "type": "boolean"
+    },
     "approval_policy": {
       "allOf": [
         {
@@ -9452,6 +9460,12 @@
       "description": "User-level marketplace entries keyed by marketplace name.",
       "type": "object"
     },
+    "max_subagent_context_window": {
+      "description": "Maximum context window in raw tokens for spawned agents before model headroom is reserved",
+      "format": "int64",
+      "minimum": 1.0,
+      "type": "integer"
+    },
     "mcp_enterprise_managed_auth": {
       "allOf": [
         {
@@ -9778,6 +9792,12 @@
         }
       ],
       "description": "Directory where Codex stores the SQLite state DB. Defaults to `$CODEX_SQLITE_HOME` when set. Otherwise uses `$CODEX_HOME`."
+    },
+    "subagent_auto_compact_token_limit": {
+      "description": "Auto-compaction threshold in tokens for spawned agents, using the configured limit scope. Omit to keep the usual inherited or model-specific threshold.",
+      "format": "int64",
+      "minimum": 1.0,
+      "type": "integer"
     },
     "suppress_unstable_features_warning": {
       "description": "Suppress warnings about unstable (under development) features.",

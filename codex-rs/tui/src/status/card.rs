@@ -334,15 +334,15 @@ impl StatusReport {
         }
         let session_id = session_id.as_ref().map(std::string::ToString::to_string);
         let forked_from = forked_from.map(|id| id.to_string());
-        let default_usage = TokenUsage::default();
-        let (context_usage, context_window) = match token_info {
-            Some(info) => (&info.last_token_usage, info.model_context_window),
-            None => (&default_usage, config.model_context_window),
-        };
-        let context_window = context_window.map(|window| StatusContextWindowData {
-            percent_remaining: context_usage.percent_of_context_window_remaining(window),
-            tokens_in_context: context_usage.tokens_in_context_window(),
-            window,
+        let context_window = token_info.and_then(|info| {
+            let window = info.model_context_window?;
+            Some(StatusContextWindowData {
+                percent_remaining: info
+                    .last_token_usage
+                    .percent_of_context_window_remaining(window),
+                tokens_in_context: info.last_token_usage.tokens_in_context_window(),
+                window,
+            })
         });
 
         let token_usage = StatusTokenUsageData {

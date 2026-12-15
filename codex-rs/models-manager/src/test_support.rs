@@ -36,5 +36,11 @@ pub fn construct_model_info_offline_for_tests(
     } else {
         &[]
     };
-    construct_model_info_from_candidates(model, candidates, ModelOrigin::ExplicitConfig, config)
+    construct_model_info_from_candidates(
+        model,
+        candidates,
+        ModelOrigin::ExplicitConfig,
+        config,
+        /*uses_api_key*/ false,
+    )
 }

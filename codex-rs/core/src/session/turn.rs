@@ -572,6 +572,7 @@ pub(crate) async fn run_turn(
     // 2. After auto-compact, unless the continuation was preempted or a steer is waiting.
 
     let mut next_step_context = Some(first_step_context);
+    let mut previous_window = turn_context.model_info().usable_context_window();
     let mut guardian_budget_compacted = false;
     let mut unfinished_plan_id = None;
     loop {
@@ -664,6 +665,45 @@ pub(crate) async fn run_turn(
                 .await?
             }
         };
+        let window = step_context.settings.model_info.usable_context_window();
+        let window_shrank =
+            window.is_some_and(|current| previous_window.is_none_or(|old| current < old));
+        previous_window = window;
+        // A login between the previous compaction check and this step can shrink the window
+        if auto_compaction_enabled
+            && window_shrank
+            && !turn_context.config.api_long_context
+            && sess.services.models_manager.uses_api_key_for_context()
+        {
+            let status = super::context_window::context_window_token_status_for_model(
+                &sess,
+                &turn_context.config,
+                Some(&turn_context),
+                &step_context.settings.model_info,
+                turn_context
+                    .config
+                    .auto_compact_token_limit_for_session(&turn_context.session_source),
+            )
+            .await;
+            if status.token_limit_reached
+                && run_auto_compact(
+                    &sess,
+                    Arc::clone(&step_context),
+                    Arc::clone(&step_context),
+                    &mut client_session,
+                    CompactionReason::ContextLimit,
+                    CompactionPhase::MidTurn,
+                    None,
+                )
+                .await?
+            {
+                if run_pending_session_start_hooks(&sess, &turn_context, &cancellation_token).await
+                {
+                    return Ok(None);
+                }
+                continue;
+            }
+        }
         // A decision can arrive while the model is writing a text-only reply.
         let prompt_pending_before_sampling = turn_context
             .retained_prompts

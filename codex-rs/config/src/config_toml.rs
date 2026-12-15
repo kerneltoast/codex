@@ -190,6 +190,23 @@ pub struct ConfigToml {
     /// Size of the context window for the model, in tokens.
     pub model_context_window: Option<i64>,
 
+    /// Allow API-key sessions to select a context window larger than 272,000 tokens.
+    /// Defaults to false, capping the window before normal headroom and compaction limits.
+    pub api_long_context: Option<bool>,
+
+    // This lives at the top level rather than in [agents], since a Codex build
+    // that doesn't know about it (including stock Codex and the copy in the
+    // ChatGPT desktop app) reads any unknown key in [agents] as an agent role
+    // and refuses to load the config. Unknown top-level keys are ignored.
+    /// Maximum context window in raw tokens for spawned agents before model headroom is reserved
+    #[schemars(range(min = 1))]
+    pub max_subagent_context_window: Option<i64>,
+
+    /// Auto-compaction threshold in tokens for spawned agents, using the configured limit scope.
+    /// Omit to keep the usual inherited or model-specific threshold.
+    #[schemars(range(min = 1))]
+    pub subagent_auto_compact_token_limit: Option<i64>,
+
     /// Token usage threshold triggering auto-compaction of conversation history.
     pub model_auto_compact_token_limit: Option<i64>,
 

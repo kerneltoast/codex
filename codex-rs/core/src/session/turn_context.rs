@@ -33,6 +33,7 @@ use codex_file_system::EnvironmentAccess;
 use codex_file_system::FileSystemEnvironmentAccessor;
 use codex_file_system::FileSystemSandboxContext;
 use codex_model_provider::SharedModelProvider;
+use codex_models_manager::PinnedContextWindow;
 use codex_protocol::SessionId;
 use codex_protocol::ThreadId;
 use codex_protocol::config_types::ShellEnvironmentPolicy;
@@ -398,6 +399,7 @@ pub struct TurnContext {
     /// Captured once so later steps do not re-read config layers to detect user preferences.
     pub(crate) use_model_token_budget_defaults: bool,
     pub(crate) auth_manager: Option<Arc<AuthManager>>,
+    models_manager: SharedModelsManager,
     /// Frozen settings used to construct this context. Legacy turn consumers
     /// keep this view even when later steps use different settings.
     pub(crate) initial_settings: Arc<ResolvedStepSettings>,
@@ -513,6 +515,7 @@ impl TurnContext {
                 && !has_explicit_settings(&config),
             config,
             auth_manager: self.auth_manager.clone(),
+            models_manager: Arc::clone(&self.models_manager),
             initial_settings: Arc::clone(&step_settings),
             disabled_plugin_ids: self.disabled_plugin_ids.clone(),
             active_host_plugin_identities: None,
@@ -660,7 +663,18 @@ impl TurnContext {
 
     /// Captures current model metadata without preparing a step.
     pub(crate) fn capture_current_model_info(&self) -> Arc<CatalogModel> {
-        Arc::clone(&self.next_step_settings.load().model_info)
+        self.model_for_current_auth(&self.next_step_settings.load())
+    }
+
+    pub(super) fn model_for_current_auth(
+        &self,
+        settings: &ResolvedStepSettings,
+    ) -> Arc<CatalogModel> {
+        settings.pinned_window.for_current_auth(
+            &settings.model_info,
+            self.models_manager.as_ref(),
+            self.config.api_long_context,
+        )
     }
 
     /// Country captured when this turn was admitted. Subsequent steps capture their own settings.
@@ -904,7 +918,8 @@ impl TurnContext {
     /// Legacy: returns the frozen initial-turn model context window.
     /// Step-scoped consumers should use their captured `StepContext::settings`.
     pub(crate) fn model_context_window(&self) -> Option<i64> {
-        self.model_info().usable_context_window()
+        self.model_for_current_auth(&self.initial_settings)
+            .usable_context_window()
     }
 
     pub(crate) fn apps_enabled(&self) -> bool {
@@ -925,9 +940,12 @@ impl TurnContext {
     ) -> Self {
         let mut config = (*self.config).clone();
         config.model = Some(model.clone());
-        let model_info = models_manager
-            .get_model_info(model.as_str(), &config.to_models_manager_config())
-            .await;
+        let (model_info, pinned_window) = PinnedContextWindow::resolve(
+            models_manager.as_ref(),
+            &model,
+            config.models_manager_config_for_session(&self.session_source),
+        )
+        .await;
         let supported_reasoning_levels = model_info
             .supported_reasoning_levels
             .iter()
@@ -963,9 +981,10 @@ impl TurnContext {
             Some(reasoning_effort),
             /*developer_instructions*/ None,
         );
-        let step_settings = Arc::new(ResolvedStepSettings::new(
+        let step_settings = Arc::new(ResolvedStepSettings::with_pinned_window(
             Arc::new(selected),
             model_info,
+            pinned_window,
             &config.features,
         ));
         config.service_tier = step_settings.service_tier.clone();
@@ -985,6 +1004,7 @@ impl TurnContext {
             configured_token_budget: self.configured_token_budget.clone(),
             use_model_token_budget_defaults: self.use_model_token_budget_defaults,
             auth_manager: self.auth_manager.clone(),
+            models_manager: Arc::clone(models_manager),
             initial_settings: Arc::clone(&step_settings),
             disabled_plugin_ids: self.disabled_plugin_ids.clone(),
             active_host_plugin_identities: self.active_host_plugin_identities.clone(),
@@ -1281,6 +1301,7 @@ impl Session {
             configured_token_budget,
             use_model_token_budget_defaults,
             auth_manager,
+            models_manager: Arc::clone(models_manager),
             initial_settings: Arc::clone(&step_settings),
             disabled_plugin_ids: session_configuration.disabled_plugin_ids.clone(),
             active_host_plugin_identities: None,
@@ -1462,13 +1483,15 @@ impl Session {
         } else {
             None
         };
-        let model_info = session_configuration
-            .step_settings
-            .resolve_model_info(
-                self.services.models_manager.as_ref(),
-                &session_configuration.model_info_overrides,
-            )
-            .await;
+        let selected = &session_configuration.step_settings;
+        let (model_info, pinned_window) = PinnedContextWindow::resolve(
+            self.services.models_manager.as_ref(),
+            selected.collaboration_mode.model(),
+            session_configuration
+                .model_info_overrides
+                .models_manager_config(selected.personality),
+        )
+        .await;
         let full_context = matches!(build_mode, TurnContextBuildMode::Full);
         if full_context {
             // Only execution and initial context creation publish model metadata.
@@ -1551,9 +1574,10 @@ impl Session {
                 snapshot: Arc::new(snapshot),
             })
         };
-        let step_settings = Arc::new(ResolvedStepSettings::new(
-            Arc::clone(&session_configuration.step_settings),
+        let step_settings = Arc::new(ResolvedStepSettings::with_pinned_window(
+            Arc::clone(selected),
             Arc::new(model_info),
+            pinned_window,
             &self.features,
         ));
         let mut turn_context: TurnContext = self.make_turn_context(

@@ -17,7 +17,6 @@ use codex_model_provider::ProviderAuthContext;
 use codex_models_manager::ModelsManagerConfig;
 use codex_models_manager::manager::ModelsManager;
 use codex_models_manager::manager::RefreshStrategy;
-use codex_models_manager::model_info::with_config_overrides;
 use codex_prompts::ResolvedModelMessages;
 use codex_protocol::models::BaseInstructionsProvenance;
 use codex_protocol::openai_models::ModelInfo;
@@ -199,6 +198,7 @@ pub(crate) async fn resolve_review_model(
         return Ok(resolve_explicit_guardian_reviewer(
             &inference,
             GuardianCatalogLookup::InitializeIfNeeded,
+            turn.config.api_long_context,
         )
         .await);
     }
@@ -270,9 +270,12 @@ pub async fn guardian_policy_model(
 ) -> anyhow::Result<Arc<ModelInfo>> {
     let thread_store = thread.thread_extension_data();
     if let Some(inference) = super::GuardianInferenceContext::for_config(config, thread_store)? {
-        let (_, model) =
-            resolve_explicit_guardian_reviewer(&inference, GuardianCatalogLookup::UseAvailable)
-                .await;
+        let (_, model) = resolve_explicit_guardian_reviewer(
+            &inference,
+            GuardianCatalogLookup::UseAvailable,
+            config.api_long_context,
+        )
+        .await;
         return Ok(Arc::clone(&model.model));
     }
     #[expect(clippy::expect_used, reason = "Required thread startup invariant")]
@@ -294,11 +297,15 @@ pub async fn guardian_policy_model(
 async fn resolve_explicit_guardian_reviewer(
     inference: &super::GuardianInferenceContext,
     lookup: GuardianCatalogLookup,
+    api_long_context: bool,
 ) -> (codex_guardian_reviewer::ReviewModel, Arc<CatalogModel>) {
     let catalog = &inference.models_manager;
     let preferred = inference.provider.approval_review_preferred_model();
     let http_client_factory = inference.http_client_factory.clone();
-    let model_config = ModelsManagerConfig::default();
+    let model_config = ModelsManagerConfig {
+        api_long_context,
+        ..Default::default()
+    };
     // Async scoring uses the available metadata while its background retry runs.
     if matches!(lookup, GuardianCatalogLookup::InitializeIfNeeded) {
         catalog
@@ -314,7 +321,7 @@ async fn resolve_explicit_guardian_reviewer(
     let reviewer = codex_guardian_reviewer::select_catalog_reviewer(eligible, preferred);
     let catalog_contains_auto_review = reviewer.is_some();
     let model_info = match reviewer {
-        Some(entry) => with_reviewer_config_overrides(entry, &model_config),
+        Some(entry) => catalog.apply_model_config(entry, &model_config),
         None => catalog.get_model_info(preferred, &model_config).await,
     };
     // An advertised reviewer gets an explicit "none" when it has no default effort.
@@ -362,20 +369,11 @@ async fn resolve_catalog_review_model(
                 .await,
         )
     } else {
-        reviewer
-            .map(|entry| with_reviewer_config_overrides(entry, &config.to_models_manager_config()))
+        reviewer.map(|entry| {
+            models_manager.apply_model_config(entry, &config.to_models_manager_config())
+        })
     };
     (review_model, guardian_model_info)
-}
-
-fn with_reviewer_config_overrides(
-    entry: CatalogModel,
-    config: &ModelsManagerConfig,
-) -> CatalogModel {
-    CatalogModel {
-        model: with_config_overrides(Arc::unwrap_or_clone(entry.model), config).into(),
-        origin: entry.origin,
-    }
 }
 
 /// Preserve provider eligibility while selecting from the latest in-memory catalog.

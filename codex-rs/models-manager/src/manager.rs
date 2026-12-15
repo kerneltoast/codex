@@ -286,6 +286,20 @@ pub trait ModelsManager: fmt::Debug + Send + Sync {
     /// Return the auth manager used for picker filtering.
     fn auth_manager(&self) -> Option<&AuthManager>;
 
+    /// Whether inference uses an API key, including provider-owned credentials
+    fn uses_api_key_for_context(&self) -> bool {
+        self.auth_manager().and_then(AuthManager::auth_mode) == Some(AuthMode::ApiKey)
+    }
+
+    /// Apply the current provider's context policy and caller overrides to a captured catalog entry
+    fn apply_model_config(
+        &self,
+        model: CatalogModel,
+        config: &ModelsManagerConfig,
+    ) -> CatalogModel {
+        config.apply_to_model(model, self.uses_api_key_for_context())
+    }
+
     /// Build picker-ready presets from the active catalog snapshot.
     fn build_available_models(&self, mut remote_models: Vec<ModelInfo>) -> Vec<ModelPreset> {
         remote_models.sort_by_key(|model| model.priority);
@@ -450,6 +464,7 @@ pub struct OpenAiModelsManager {
 pub struct StaticModelsManager {
     remote_models: Vec<ModelInfo>,
     auth_manager: Option<Arc<AuthManager>>,
+    has_provider_api_key: bool,
     origin: ModelOrigin,
 }
 
@@ -540,8 +555,15 @@ impl StaticModelsManager {
         Self {
             remote_models: model_catalog.models,
             auth_manager,
+            has_provider_api_key: false,
             origin,
         }
+    }
+
+    /// Provider credentials take precedence over an unrelated first-party login
+    pub fn with_provider_api_key(mut self, enabled: bool) -> Self {
+        self.has_provider_api_key = enabled;
+        self
     }
 }
 
@@ -738,6 +760,10 @@ impl ModelsManager for OpenAiModelsManager {
         self.auth_manager.as_deref()
     }
 
+    fn uses_api_key_for_context(&self) -> bool {
+        self.endpoint_client.has_command_auth() || self.uses_api_key_auth()
+    }
+
     #[tracing::instrument(skip_all, fields(model = model))]
     fn get_model_info<'a>(
         &'a self,
@@ -761,7 +787,8 @@ impl ModelsManager for OpenAiModelsManager {
                     model: model.into(),
                 })
             };
-            let mut resolved = construct_model_info(model, remote, config);
+            let mut resolved =
+                construct_model_info(model, remote, config, self.uses_api_key_for_context());
             // Sending every tool schema can exhaust the context even after compaction.
             if resolved.origin == ModelOrigin::Synthetic
                 && config.model_catalog.is_none()
@@ -1224,7 +1251,13 @@ impl ModelsManager for StaticModelsManager {
         config: &'a ModelsManagerConfig,
     ) -> ModelsManagerFuture<'a, CatalogModel> {
         Box::pin(async move {
-            construct_model_info_from_candidates(model, &self.remote_models, self.origin, config)
+            construct_model_info_from_candidates(
+                model,
+                &self.remote_models,
+                self.origin,
+                config,
+                self.uses_api_key_for_context(),
+            )
         })
     }
 
@@ -1274,6 +1307,11 @@ impl ModelsManager for StaticModelsManager {
 
     fn auth_manager(&self) -> Option<&AuthManager> {
         self.auth_manager.as_deref()
+    }
+
+    fn uses_api_key_for_context(&self) -> bool {
+        self.has_provider_api_key
+            || self.auth_manager().and_then(AuthManager::auth_mode) == Some(AuthMode::ApiKey)
     }
 
     fn list_collaboration_modes(&self) -> Vec<CollaborationModeMask> {
@@ -1363,27 +1401,29 @@ pub(crate) fn construct_model_info_from_candidates(
     candidates: &[ModelInfo],
     origin: ModelOrigin,
     config: &ModelsManagerConfig,
+    uses_api_key: bool,
 ) -> CatalogModel {
     let remote = find_model_from_candidates(model, candidates).map(|model| CatalogModel {
         model: model.into(),
         origin,
     });
-    construct_model_info(model, remote, config)
+    construct_model_info(model, remote, config, uses_api_key)
 }
 
 fn construct_model_info(
     model: &str,
     remote: Option<CatalogModel>,
     config: &ModelsManagerConfig,
+    uses_api_key: bool,
 ) -> CatalogModel {
     let mut resolved = remote.unwrap_or_else(|| CatalogModel {
         model: model_info::model_info_from_slug(model).into(),
         origin: ModelOrigin::Synthetic,
     });
-    let mut metadata = Arc::unwrap_or_clone(resolved.model);
-    metadata.slug = model.to_owned();
-    resolved.model = model_info::with_config_overrides(metadata, config).into();
-    resolved
+    if resolved.slug != model {
+        resolved.slug = model.to_owned();
+    }
+    config.apply_to_model(resolved, uses_api_key)
 }
 
 #[cfg(test)]

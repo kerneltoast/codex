@@ -768,11 +768,18 @@ impl ModelProvider for ConfiguredModelProvider {
         settings: ModelCatalogSettings,
     ) -> SharedModelsManager {
         if let Some(model_catalog) = config_model_catalog {
-            return Arc::new(StaticModelsManager::new(
-                self.auth_manager.clone(),
-                model_catalog,
-                codex_models_manager::ModelOrigin::ExplicitConfig,
-            ));
+            return Arc::new(
+                StaticModelsManager::new(
+                    self.auth_manager.clone(),
+                    model_catalog,
+                    codex_models_manager::ModelOrigin::ExplicitConfig,
+                )
+                .with_provider_api_key(
+                    self.info.env_key.is_some()
+                        || self.info.experimental_bearer_token.is_some()
+                        || self.info.has_command_auth(),
+                ),
+            );
         }
         let endpoint = Arc::new(
             OpenAiModelsEndpoint::new(

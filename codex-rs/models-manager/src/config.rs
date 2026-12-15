@@ -4,6 +4,10 @@ use codex_protocol::openai_models::ModelsResponse;
 #[derive(Debug, Clone, Default)]
 pub struct ModelsManagerConfig {
     pub model_context_window: Option<i64>,
+    /// Opt in to long context with API-key authentication
+    pub api_long_context: bool,
+    /// A ceiling on the resolved window, including any explicit `model_context_window` override
+    pub model_context_window_limit: Option<i64>,
     pub model_auto_compact_token_limit: Option<i64>,
     pub tool_output_token_limit: Option<usize>,
     pub base_instructions: Option<String>,

@@ -405,10 +405,10 @@ impl ChatWidget {
     }
 
     pub(super) fn status_line_context_window_size(&self) -> Option<i64> {
+        // Only the runtime knows the selected provider's cap and the model's reserved headroom
         self.token_info
             .as_ref()
             .and_then(|info| info.model_context_window)
-            .or(self.config.model_context_window)
     }
 
     pub(super) fn status_line_context_remaining_percent(&self) -> Option<i64> {
@@ -416,7 +416,7 @@ impl ChatWidget {
             return None;
         }
         let Some(context_window) = self.status_line_context_window_size() else {
-            return Some(100);
+            return self.token_info.is_none().then_some(100);
         };
         let default_usage = TokenUsage::default();
         let usage = self

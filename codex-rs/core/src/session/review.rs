@@ -22,11 +22,12 @@ pub(super) async fn spawn_review_thread(
             config.http_client_factory(),
         )
         .await;
-    let review_model_info = sess
-        .services
-        .models_manager
-        .get_model_info(&model, &config.to_models_manager_config())
-        .await;
+    let (review_model_info, pinned_window) = codex_models_manager::PinnedContextWindow::resolve(
+        sess.services.models_manager.as_ref(),
+        &model,
+        config.to_models_manager_config(),
+    )
+    .await;
     // For reviews, disable web_search and view_image regardless of global settings.
     let mut review_features = sess.features.clone();
     let _ = review_features.disable(Feature::WebSearchRequest);
@@ -91,9 +92,10 @@ pub(super) async fn spawn_review_thread(
     selected.collaboration_mode.settings.model = model.clone();
     selected.collaboration_mode.settings.reasoning_effort = reasoning_effort.clone();
     selected.service_tier = service_tier;
-    let step_settings = Arc::new(ResolvedStepSettings::new(
+    let step_settings = Arc::new(ResolvedStepSettings::with_pinned_window(
         Arc::new(selected),
         Arc::new(model_info.clone()),
+        pinned_window,
         &review_features,
     ));
     per_turn_config.model = Some(model);

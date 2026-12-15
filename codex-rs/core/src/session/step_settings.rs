@@ -6,6 +6,7 @@ use crate::config::ConstraintResult;
 use codex_config::ConfigRequirements;
 use codex_features::Features;
 use codex_models_manager::ModelsManagerConfig;
+use codex_models_manager::PinnedContextWindow;
 use codex_models_manager::manager::ModelsManager;
 use codex_otel::SessionTelemetry;
 use codex_protocol::RequestCountry;
@@ -55,6 +56,7 @@ pub(crate) struct ResolvedStepSettings {
     /// tiers must not be reconstructed from the effective values below.
     selected: Arc<StepSettings>,
     pub(crate) model_info: Arc<CatalogModel>,
+    pub(super) pinned_window: PinnedContextWindow,
     /// Effective request summary: the configured value or the pinned model's default.
     pub(crate) reasoning_summary: ReasoningSummary,
     /// Tier sent on requests, filtered by feature and model support.
@@ -86,10 +88,23 @@ impl ResolvedStepSettings {
             super::get_service_tier(selected.service_tier.clone(), features, &model_info);
         Self {
             selected,
+            pinned_window: PinnedContextWindow::from_model(&model_info),
             model_info,
             reasoning_summary,
             service_tier,
             mcp_approvals_reviewer_override: None,
+        }
+    }
+
+    pub(super) fn with_pinned_window(
+        selected: Arc<StepSettings>,
+        model_info: Arc<CatalogModel>,
+        pinned_window: PinnedContextWindow,
+        features: &Features,
+    ) -> Self {
+        Self {
+            pinned_window,
+            ..Self::new(selected, model_info, features)
         }
     }
 
@@ -166,13 +181,27 @@ impl ResolvedStepSettings {
         features: &Features,
     ) -> ConstraintResult<Self> {
         let selected = self.selected.apply(update, constraints)?;
-        let model_info =
+        let (model_info, pinned_window) =
             if selected.collaboration_mode.model() == self.selected.collaboration_mode.model() {
-                Arc::clone(&self.model_info)
+                (
+                    self.pinned_window.for_current_auth(
+                        &self.model_info,
+                        models_manager,
+                        overrides.api_long_context,
+                    ),
+                    self.pinned_window,
+                )
             } else {
-                Arc::new(selected.resolve_model_info(models_manager, overrides).await)
+                let (model, window) = PinnedContextWindow::resolve(
+                    models_manager,
+                    selected.collaboration_mode.model(),
+                    overrides.models_manager_config(selected.personality),
+                )
+                .await;
+                (Arc::new(model), window)
             };
-        let mut next = Self::new(Arc::new(selected), model_info, features);
+        let mut next =
+            Self::with_pinned_window(Arc::new(selected), model_info, pinned_window, features);
         next.mcp_approvals_reviewer_override = update
             .approvals_reviewer
             .or(self.mcp_approvals_reviewer_override);
@@ -213,6 +242,8 @@ impl ResolvedStepSettings {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ModelInfoOverrides {
     pub(crate) context_window: Option<i64>,
+    pub(crate) api_long_context: bool,
+    pub(crate) context_window_limit: Option<i64>,
     pub(crate) auto_compact_token_limit: Option<i64>,
     pub(crate) tool_output_token_limit: Option<usize>,
     pub(crate) base_instructions: Option<String>,
@@ -222,6 +253,8 @@ impl From<ModelsManagerConfig> for ModelInfoOverrides {
     fn from(config: ModelsManagerConfig) -> Self {
         Self {
             context_window: config.model_context_window,
+            api_long_context: config.api_long_context,
+            context_window_limit: config.model_context_window_limit,
             auto_compact_token_limit: config.model_auto_compact_token_limit,
             tool_output_token_limit: config.tool_output_token_limit,
             base_instructions: config.base_instructions,
@@ -236,6 +269,8 @@ impl ModelInfoOverrides {
     ) -> ModelsManagerConfig {
         ModelsManagerConfig {
             model_context_window: self.context_window,
+            api_long_context: self.api_long_context,
+            model_context_window_limit: self.context_window_limit,
             model_auto_compact_token_limit: self.auto_compact_token_limit,
             tool_output_token_limit: self.tool_output_token_limit,
             base_instructions: self.base_instructions.clone(),

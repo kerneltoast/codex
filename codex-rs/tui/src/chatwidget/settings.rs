@@ -350,14 +350,25 @@ impl ChatWidget {
         has_chatgpt_account: bool,
         has_codex_backend_auth: bool,
     ) {
-        let api_key_changed = self.daybreak_uses_api_key_auth()
-            || status_account_display == Some(StatusAccountDisplay::ApiKey);
+        let was_api_key = self.status_account_display == Some(StatusAccountDisplay::ApiKey);
+        let is_api_key = status_account_display == Some(StatusAccountDisplay::ApiKey);
+        let refresh_api_models = self.daybreak_uses_api_key_auth() || is_api_key;
+        if was_api_key != is_api_key {
+            // Usage survives an account change, but the new route can have a different window
+            if let Some(Some(info)) = &mut self.review.pre_review_token_info {
+                info.model_context_window = None;
+            }
+            if let Some(mut info) = self.token_info.take() {
+                info.model_context_window = None;
+                self.apply_token_info(info);
+            }
+        }
         self.invalidate_account_state();
         self.status_account_display = status_account_display;
         self.account_plan = plan_type;
         self.plan_type = plan_type;
         self.has_chatgpt_account = has_chatgpt_account;
-        if api_key_changed
+        if refresh_api_models
             || (self.model_catalog.models().is_empty()
                 && self.thread_params_mode != crate::ThreadParamsMode::Cloud)
         {

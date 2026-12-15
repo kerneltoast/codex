@@ -209,6 +209,7 @@ mod runtime_refresh;
 pub(crate) use runtime_refresh::RuntimeConfigRefresh;
 #[cfg(test)]
 mod schema;
+mod subagent_context;
 mod token_budget_startup;
 mod windows_sandbox_config;
 pub use crate::statsig::HostIdentity as StatsigHostIdentity;
@@ -704,6 +705,9 @@ pub struct Config {
     /// Size of the context window for the model, in tokens.
     pub model_context_window: Option<i64>,
 
+    /// Whether API-key sessions may select a context window above 272,000 tokens
+    pub api_long_context: bool,
+
     /// Token usage threshold triggering auto-compaction of conversation history.
     pub model_auto_compact_token_limit: Option<i64>,
 
@@ -1049,6 +1053,12 @@ pub struct Config {
 
     /// User-configured maximum number of spawned agent threads per session.
     pub agent_max_threads: Option<usize>,
+
+    /// Upper bound on a spawned agent's raw model context window
+    pub max_subagent_context_window: Option<i64>,
+
+    /// Explicit auto-compaction threshold for spawned agent threads
+    pub subagent_auto_compact_token_limit: Option<i64>,
 
     /// Preferred model when selecting a model for a subagent. The spawn call must name a model.
     pub agent_default_subagent_model: Option<String>,
@@ -1974,6 +1984,8 @@ impl Config {
     pub fn to_models_manager_config(&self) -> ModelsManagerConfig {
         ModelsManagerConfig {
             model_context_window: self.model_context_window,
+            api_long_context: self.api_long_context,
+            model_context_window_limit: None,
             model_auto_compact_token_limit: self.model_auto_compact_token_limit,
             tool_output_token_limit: self.tool_output_token_limit,
             base_instructions: self.base_instructions.clone().filter(|_| {
@@ -4474,6 +4486,10 @@ impl Config {
                 "agents.max_concurrent_threads_per_session must be at least 1",
             ));
         }
+        subagent_context::validate(
+            cfg.max_subagent_context_window,
+            cfg.subagent_auto_compact_token_limit,
+        )?;
         let agent_max_depth = cfg
             .agents
             .as_ref()
@@ -4934,6 +4950,7 @@ impl Config {
             service_tier,
             review_model,
             model_context_window: cfg.model_context_window,
+            api_long_context: cfg.api_long_context.unwrap_or(false),
             model_auto_compact_token_limit: cfg.model_auto_compact_token_limit,
             model_auto_compact_token_limit_scope: cfg
                 .model_auto_compact_token_limit_scope
@@ -5024,6 +5041,8 @@ impl Config {
             tool_output_token_limit: cfg.tool_output_token_limit,
             agents_enabled,
             agent_max_threads,
+            max_subagent_context_window: cfg.max_subagent_context_window,
+            subagent_auto_compact_token_limit: cfg.subagent_auto_compact_token_limit,
             agent_default_subagent_model,
             agent_default_subagent_reasoning_effort,
             agent_max_depth,

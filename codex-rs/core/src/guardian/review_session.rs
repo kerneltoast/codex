@@ -380,6 +380,7 @@ async fn run_review_on_session(
             &params.spawn_config,
             inherited_turn,
             &model_info,
+            params.spawn_config.model_auto_compact_token_limit,
         )
         .await
         .token_limit_reached;
