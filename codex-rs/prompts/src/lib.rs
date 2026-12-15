@@ -10,9 +10,15 @@ mod review_exit;
 mod review_request;
 mod update_plan_instructions;
 
+pub use compact::LEGACY_SUMMARY_PREFIX;
 pub use compact::SUMMARIZATION_PROMPT;
+pub use compact::SUMMARY_ID_PROMPT;
 pub use compact::SUMMARY_PREFIX;
+pub use compact::SUMMARY_QUOTATION_NOTE;
+pub use compact::SUMMARY_REUSE_PROMPT;
+pub use compact::SUMMARY_SOURCES_PROMPT;
 pub use dispatch_policy::SUBAGENT_MODEL_ROUTING_GUIDANCE;
+pub use guardian_instructions::GUARDIAN_SUMMARIZATION_PROMPT;
 pub use guardian_instructions::GuardianClassifierInstructions;
 pub use guardian_instructions::GuardianPolicyInstructions;
 pub use guardian_instructions::render_guardian_rejection;

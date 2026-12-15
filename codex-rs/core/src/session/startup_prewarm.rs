@@ -36,6 +36,7 @@ use codex_otel::STARTUP_PREWARM_DURATION_METRIC;
 use codex_otel::SessionTelemetry;
 use codex_otel::SpanLink;
 use codex_protocol::error::CodexErr;
+use codex_protocol::error::CodexErrorDetails;
 use codex_protocol::error::Result as CodexResult;
 use codex_protocol::models::BaseInstructions;
 use futures::FutureExt;
@@ -507,33 +508,8 @@ async fn schedule_startup_prewarm_inner(
         }
     };
     let build_prompt_started_at = Instant::now();
-    let prompt_input = if matches!(input, PrewarmInput::History) {
-        let snapshot = session.clone_history().await;
-        let durations = Arc::clone(&snapshot.file_audio_durations);
-        let mut history = snapshot
-            .for_prompt(
-                &step_context.settings.model_info.input_modalities,
-                session.services.image_store.as_ref(),
-            )
-            .await;
-        if crate::compact_audio::applies(
-            &step_context.turn,
-            &step_context.settings.model_info.input_modalities,
-        ) && crate::compact_audio::request_exceeds_budget(&history, &durations)
-        {
-            record_after_preconnect(Instant::now(), "skipped");
-            return Ok(client_session);
-        }
-        session
-            .services
-            .executed_tool_calls
-            .attach_to_prompt(&mut history, &mut HashMap::new());
-        history
-    } else {
-        Vec::new()
-    };
-    let startup_prompt = build_prompt(
-        prompt_input,
+    let mut startup_prompt = build_prompt(
+        Vec::new(),
         step_context.as_ref(),
         BaseInstructions {
             text: base_instructions,
@@ -543,6 +519,47 @@ async fn schedule_startup_prewarm_inner(
             .current_window_uses_incremental_tools(&step_context)
             .await,
     );
+    let mut quoted_version = None;
+    if matches!(input, PrewarmInput::History) {
+        let snapshot = session.clone_history().await;
+        let mut items = snapshot
+            .clone()
+            .for_prompt_annotated(
+                &step_context.settings.model_info.input_modalities,
+                session.services.image_store.as_ref(),
+            )
+            .await;
+        let projection = crate::compact::user_history::fit_request(
+            &mut items,
+            &startup_prompt,
+            &step_context,
+            &snapshot,
+            super::async_compaction::threshold(&session, &step_context),
+            /*force_omit*/ false,
+        );
+        if projection.included() {
+            quoted_version = Some(snapshot.history_version());
+        }
+        let mut history = items
+            .into_iter()
+            .map(|entry| entry.item)
+            .collect::<Vec<_>>();
+        if crate::compact_audio::applies(
+            &step_context.turn,
+            &step_context.settings.model_info.input_modalities,
+        ) && crate::compact_audio::request_exceeds_budget(
+            &history,
+            &snapshot.file_audio_durations,
+        ) {
+            record_after_preconnect(Instant::now(), "skipped");
+            return Ok(client_session);
+        }
+        session
+            .services
+            .executed_tool_calls
+            .attach_to_prompt(&mut history, &mut HashMap::new());
+        startup_prompt.input = history;
+    }
     startup_turn_context.session_telemetry.record_startup_phase(
         "startup_prewarm_build_prompt",
         build_prompt_started_at.elapsed(),
@@ -573,7 +590,7 @@ async fn schedule_startup_prewarm_inner(
         .reasoning_effort_for_request(&step_context.settings, RequestEffortUsage::Sampling)
         .await;
     let websocket_warmup_started_at = Instant::now();
-    client_session
+    if let Err(error) = client_session
         .prewarm_websocket(
             &Arc::new(startup_prompt),
             &step_context.settings.model_info,
@@ -583,7 +600,21 @@ async fn schedule_startup_prewarm_inner(
             step_context.settings.service_tier.clone(),
             &responses_metadata,
         )
-        .await?;
+        .await
+    {
+        // The first real request adds input to the warmup prefix
+        if matches!(error.details(), CodexErrorDetails::ContextWindowExceeded)
+            && let Some(version) = quoted_version
+        {
+            session
+                .state
+                .lock()
+                .await
+                .history
+                .reject_user_quotes(version);
+        }
+        return Err(error);
+    }
     let finished_at = Instant::now();
     record_after_preconnect(finished_at, "completed");
     startup_turn_context.session_telemetry.record_startup_phase(

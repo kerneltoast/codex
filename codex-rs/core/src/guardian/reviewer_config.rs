@@ -102,6 +102,9 @@ pub fn build_guardian_review_session_config(
     );
     guardian_config.base_instructions = Some(instructions);
     guardian_config.base_instructions_provenance = Some(BaseInstructionsProvenance::Custom);
+    // The reviewer's trusted session role selects its evidence-memory prompt. Do not inherit
+    // a custom prompt intended to summarize the actor's task, regardless of provider routing.
+    guardian_config.compact_prompt = None;
     if let Some(live_network_config) = live_network_config
         && guardian_config.permissions.network.is_some()
     {

@@ -186,9 +186,19 @@ pub(crate) struct ActiveInputContext<'a>(HashMap<ResponseItemId, &'a ResponseIte
 
 impl<'a> ActiveInputContext<'a> {
     pub(crate) fn from_history(history: &'a crate::context_manager::ContextManager) -> Self {
-        let Some(context) = history
+        history
             .world_state_baseline()
-            .and_then(|baseline| baseline.section(AdditionalContextState::ID))
+            .map_or_else(Self::default, |snapshot| {
+                Self::from_snapshot(snapshot, history.annotated_items())
+            })
+    }
+
+    pub(crate) fn from_snapshot(
+        snapshot: &WorldStateSnapshot,
+        items: &'a [ResponseItemEnvelope],
+    ) -> Self {
+        let Some(context) = snapshot
+            .section(AdditionalContextState::ID)
             .and_then(|section| Snapshot::deserialize(section).ok())
         else {
             return Self::default();
@@ -196,8 +206,7 @@ impl<'a> ActiveInputContext<'a> {
         let mut active: std::collections::HashSet<_> =
             context.into_values().map(|(_, id)| id).collect();
         Self(
-            history
-                .annotated_items()
+            items
                 .iter()
                 .filter_map(|item| {
                     let id = item.id()?;
@@ -224,6 +233,40 @@ impl<'a> ActiveInputContext<'a> {
                 selected.insert(index, original.clone());
             }
         }
+    }
+
+    /// Restore active prefix input at installation, after rebasing concurrent world state
+    pub(crate) fn restore(
+        &self,
+        replaced: &[ResponseItemEnvelope],
+        retained: &mut [ResponseItemEnvelope],
+    ) -> Vec<ResponseItemEnvelope> {
+        if self.0.is_empty() {
+            return Vec::new();
+        }
+        let retained_indices: HashMap<_, _> = retained
+            .iter()
+            .enumerate()
+            .filter_map(|(index, item)| item.id().map(|id| (id.clone(), index)))
+            .collect();
+        let mut restored = std::collections::HashSet::new();
+        let mut missing = Vec::new();
+        for item in replaced {
+            let Some(id) = item.id() else { continue };
+            let Some(&original) = self.0.get(id) else {
+                continue;
+            };
+            if !restored.insert(id) {
+                continue;
+            }
+            if let Some(&index) = retained_indices.get(id) {
+                // Restore the full envelope, including metadata used by audio retention
+                retained[index].clone_from(original);
+            } else {
+                missing.push(original.clone());
+            }
+        }
+        missing
     }
 }
 

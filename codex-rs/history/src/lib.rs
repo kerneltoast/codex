@@ -116,6 +116,16 @@ pub struct CodexHarnessMetadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sampled_through_sequence: Option<u64>,
 
+    /// Replay can assign missing sequences differently after a fork drops
+    /// items. Such numbers only identify media in this live history.
+    #[serde(skip)]
+    pub provisional_media_sequence: bool,
+
+    /// The text watermark doesn't tell us which attachments reached an ordinary
+    /// request. A model can accept only some modalities.
+    #[serde(default, skip_serializing_if = "SampledUserMedia::is_empty")]
+    pub sampled_user_media: SampledUserMedia,
+
     /// Original inline images to sanitize again on resume or fork.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub image_replay_sources: Vec<ImageReplaySource>,
@@ -572,12 +582,34 @@ impl RolloutItem {
     }
 }
 
+/// Each flag covers all surviving parts of one kind in a user message
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SampledUserMedia {
+    pub audio: bool,
+    pub images: bool,
+}
+
+impl SampledUserMedia {
+    pub fn is_empty(&self) -> bool {
+        !self.audio && !self.images
+    }
+
+    pub fn merge(&mut self, other: Self) {
+        self.audio |= other.audio;
+        self.images |= other.images;
+    }
+}
+
+pub type UserMediaReceipts = BTreeMap<u64, SampledUserMedia>;
+
 /// Host-only data saved with a rollout event to support recovery.
 #[derive(Debug, Clone, Default)]
 pub struct RolloutEventMetadata {
     /// Last item covered by the context count, or zero for an empty prefix
     pub usage_through_sequence: Option<u64>,
     pub usage_replay: Option<Box<UsageReplayTarget>>,
+    /// User media newly delivered in this turn, by history sequence
+    pub sampled_user_media: UserMediaReceipts,
     /// Exact audio file identities rejected by the provider for the failed turn.
     pub rejected_audio_file_ids: Vec<String>,
 }

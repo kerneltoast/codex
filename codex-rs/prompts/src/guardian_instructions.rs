@@ -12,6 +12,9 @@ use codex_protocol::models::input_text;
 const TENANT_POLICY_CONFIG_PLACEHOLDER: &str = "{{ tenant_policy_config }}";
 const EXTRA_POLICY_PLACEHOLDER: &str = "{{ extra_policy }}";
 
+/// Compacts the reviewer's evidence without adopting the coding agent's work or instructions
+pub const GUARDIAN_SUMMARIZATION_PROMPT: &str = include_str!("../templates/compact/guardian.md");
+
 /// Reviewer base instructions composed from the effective policy and caller-owned output contract.
 #[derive(Debug, Clone, Copy)]
 pub struct GuardianPolicyInstructions<'a> {

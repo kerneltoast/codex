@@ -1,4 +1,5 @@
 use super::ContextualUserFragment;
+use codex_history::ResponseItemEnvelope;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ContentItemKind;
 use codex_protocol::models::ResponseItem;
@@ -36,6 +37,12 @@ impl CompactionSummary {
         // Only unclassified older checkpoints need text-based recognition
         role == "user"
             && matches!(content.as_slice(), [ContentItem::InputText { text }] if crate::compact::is_summary_message(text))
+    }
+
+    pub(crate) fn envelope(item: ResponseItem) -> ResponseItemEnvelope {
+        let mut envelope = ResponseItemEnvelope::new(item);
+        envelope.metadata.get_or_insert_default().compaction_output = true;
+        envelope
     }
 
     pub(crate) fn new(summary: impl Into<String>) -> Self {

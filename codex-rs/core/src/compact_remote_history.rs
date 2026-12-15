@@ -8,16 +8,29 @@ use crate::context_manager::estimate_item_token_count_with_audio;
 use crate::session::FileAudioDurations;
 use crate::session::turn_context::TurnContext;
 use crate::tools::is_matching_tool_output;
+use codex_history::CodexHarnessMetadata;
 use codex_history::ResponseItemEnvelope;
 use codex_protocol::models::BaseInstructions;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::FunctionCallOutputBody;
 use codex_protocol::models::FunctionCallOutputPayload;
 use codex_protocol::models::ResponseItem;
-use codex_utils_output_truncation::approx_token_count;
+use codex_protocol::openai_models::CatalogModel;
+use codex_tools::ToolSpec;
 
-const CONTEXT_WINDOW_TRUNCATED_OUTPUT_MESSAGE: &str =
-    "Output exceeded the available model context and was truncated";
+mod budget;
+mod clipped_output;
+
+pub(crate) use budget::HistoryFit;
+use budget::PromptBudget;
+pub(crate) use budget::local_instruction_budget;
+pub(crate) use budget::measured_text_usage;
+pub(crate) use budget::prepare_summary_request;
+pub(crate) use budget::prompt_tool_token_count;
+pub(crate) use clipped_output::ClippedToolOutput;
+pub(crate) use clipped_output::has_stable_text_projection;
+
+const CONTEXT_WINDOW_TRUNCATED_OUTPUT_MESSAGE: &str = "Tool output omitted for compaction";
 
 pub(crate) struct HistoryItemGroup<'a> {
     pub(crate) source_position: usize,
@@ -114,63 +127,173 @@ pub(crate) fn trim_function_call_history_to_fit_context_window(
     turn_context: &TurnContext,
     context_window: Option<i64>,
     base_instructions: &BaseInstructions,
-) -> (usize, i64) {
+    prompt_tools: &[ToolSpec],
+    model_info: &CatalogModel,
+    summary_instruction: &ResponseItem,
+) -> HistoryFit {
     let Some(context_window) = context_window else {
-        return (0, 0);
+        if history.suppress_user_quotes() {
+            history.omit_user_quotes();
+        }
+        return HistoryFit::default();
     };
-    // Keep the unclamped total so replacing an item cannot lose an overflow hidden by i64
-    // saturation in the normal history estimator.
-    let base_tokens =
-        i128::try_from(approx_token_count(&base_instructions.text)).unwrap_or(i128::MAX);
-    let audio_durations = &history.file_audio_durations;
-    let original_items = history.annotated_items();
-    let mut estimated_tokens = original_items
-        .iter()
-        .map(|item| i128::from(estimate_item_token_count_with_audio(item, audio_durations)))
-        .fold(base_tokens, i128::saturating_add);
-    let initial_estimated_tokens = i64::try_from(estimated_tokens).unwrap_or(i64::MAX);
-    if initial_estimated_tokens <= context_window {
-        return (0, 0);
+    let mut budget = PromptBudget::measure(
+        history,
+        turn_context,
+        context_window,
+        base_instructions,
+        prompt_tools,
+        model_info,
+        summary_instruction,
+    );
+    // With a measured prefix the quote-free request might already fit.
+    // Don't spend uncertain savings on another index or clip a tool result
+    // unless the provider actually rejects the smaller request.
+    if (budget.initial_tokens > i128::from(context_window) || history.suppress_user_quotes())
+        && budget.omit_quotes(history)
+        && budget.initial_tokens > i128::from(context_window)
+    {
+        let mut fit = budget.fit(0, budget.initial_tokens, None);
+        fit.deferred = Some(Box::new(budget));
+        return fit;
     }
-    let mut rewritten_items = Vec::new();
-    let mut retained_len = original_items.len();
+    let (fit, selected) = fit_outputs(
+        history.annotated_items(),
+        &history.file_audio_durations,
+        turn_context,
+        &budget,
+    );
+    if let Some((&retained_len, _)) = selected.first_key_value() {
+        let mut items = history.annotated_items()[..retained_len].to_vec();
+        items.extend(selected.into_values());
+        history.replace_annotated(items);
+    }
+    fit
+}
+
+impl HistoryFit {
+    pub(crate) fn deferred(&self) -> bool {
+        self.deferred.is_some()
+    }
+
+    /// Only a stable text projection can have a measured prefix. Reuse the
+    /// exact request that failed instead of recapturing live session state.
+    pub(crate) fn refit(
+        &mut self,
+        input: &mut Vec<ResponseItem>,
+        metadata: &mut Vec<Option<CodexHarnessMetadata>>,
+        turn: &TurnContext,
+    ) -> bool {
+        let Some(budget) = self.deferred.take() else {
+            return false;
+        };
+        if input.len() != metadata.len() {
+            return false;
+        }
+        let mut items: Vec<_> = input
+            .drain(..)
+            .zip(metadata.drain(..))
+            .map(|(item, metadata)| ResponseItemEnvelope { item, metadata })
+            .collect();
+        let (fit, selected) = fit_outputs(&items, &FileAudioDurations::default(), turn, &budget);
+        let smaller = fit.trimmed.0 > 0;
+        if let Some((&retained_len, _)) = selected.first_key_value() {
+            items.truncate(retained_len);
+            items.extend(selected.into_values());
+        }
+        for entry in items {
+            input.push(entry.item);
+            metadata.push(entry.metadata);
+        }
+        *self = fit;
+        smaller
+    }
+}
+
+fn fit_outputs(
+    original_items: &[ResponseItemEnvelope],
+    audio_durations: &FileAudioDurations,
+    turn_context: &TurnContext,
+    budget: &PromptBudget,
+) -> (HistoryFit, BTreeMap<usize, ResponseItemEnvelope>) {
+    let context_window = budget.context_window;
+    let mut estimated_tokens = budget.initial_tokens;
+    if i64::try_from(estimated_tokens).unwrap_or(i64::MAX) <= context_window {
+        return (budget.fit(0, estimated_tokens, None), BTreeMap::new());
+    }
+    let mut selected = BTreeMap::new();
+    let mut rewritten_outputs = 0;
+    let mut clipped_output = None;
+    let sampled = crate::context_manager::sampled_through(original_items);
     for group in
         newest_history_item_groups(original_items, ResponseItemEnvelope::is_always_retained)
     {
         if i64::try_from(estimated_tokens).unwrap_or(i64::MAX) <= context_window {
             break;
         }
-        if should_retain_client_item(group.source, &turn_context.config.features) {
+        if should_retain_client_item(group.source, &turn_context.config.features)
+            || budget.protects(&group, sampled)
+        {
             break;
         }
-        let Some(rewritten_item) = rewritten_output_for_context_window(group.source) else {
+        let original_group_tokens = group.estimated_token_count(audio_durations);
+        let original_source_tokens = i128::from(estimate_item_token_count_with_audio(
+            &group.source.item,
+            audio_durations,
+        ));
+        let retained_call_tokens = group.tool_call.map_or(0, |call| {
+            i128::from(estimate_item_token_count_with_audio(
+                &call.item,
+                audio_durations,
+            ))
+        });
+        let other_tokens = estimated_tokens.saturating_sub(original_group_tokens);
+        let available_tokens = i128::from(context_window)
+            .saturating_sub(other_tokens)
+            .saturating_sub(retained_call_tokens)
+            .max(0);
+        let Some(rewritten_item) =
+            rewritten_output_for_context_window(group.source, available_tokens)
+        else {
             break;
         };
-        estimated_tokens = estimated_tokens
-            .saturating_sub(group.estimated_token_count(audio_durations))
-            .saturating_add(i128::from(estimate_item_token_count_with_audio(
-                &rewritten_item.item,
-                audio_durations,
-            )));
-        retained_len = group.source_position;
-        rewritten_items.push(rewritten_item);
+        let rewritten_tokens = i128::from(estimate_item_token_count_with_audio(
+            &rewritten_item.item,
+            audio_durations,
+        ));
+        if rewritten_tokens >= original_source_tokens {
+            // Parallel results can end with a tiny result that is already smaller than a
+            // notice. Keep its entire group and continue to an earlier eligible output.
+            group.keep(&mut selected, group.source.clone());
+            continue;
+        }
+        estimated_tokens = other_tokens
+            .saturating_add(retained_call_tokens)
+            .saturating_add(rewritten_tokens);
+        if let Some(call) = group.tool_call {
+            selected.insert(group.source_position - 1, call.clone());
+        }
+        if group.source_position + 1 == original_items.len() {
+            clipped_output = budget.clipped_output(&group);
+        }
+        selected.insert(group.source_position, rewritten_item);
+        rewritten_outputs += 1;
     }
 
-    let rewritten_outputs = rewritten_items.len();
-    if rewritten_outputs > 0 {
-        let mut items = original_items[..retained_len].to_vec();
-        items.extend(rewritten_items.into_iter().rev());
-        history.replace_annotated(items);
+    if rewritten_outputs == 0 {
+        selected.clear();
     }
-
-    let final_estimated_tokens = i64::try_from(estimated_tokens).unwrap_or(i64::MAX);
-    let estimated_deleted_tokens = initial_estimated_tokens.saturating_sub(final_estimated_tokens);
-    (rewritten_outputs, estimated_deleted_tokens)
+    (
+        budget.fit(rewritten_outputs, estimated_tokens, clipped_output),
+        selected,
+    )
 }
 
 fn rewritten_output_for_context_window(
     envelope: &ResponseItemEnvelope,
+    max_tokens: i128,
 ) -> Option<ResponseItemEnvelope> {
+    let max_bytes = usize::try_from(max_tokens.max(0).saturating_mul(4)).unwrap_or(usize::MAX);
     let item = match &envelope.item {
         ResponseItem::FunctionCallOutput {
             id,
@@ -184,7 +307,13 @@ fn rewritten_output_for_context_window(
             call_id: call_id.clone(),
             name: name.clone(),
             namespace: namespace.clone(),
-            output: truncated_output_payload(output),
+            output: truncated_output_payload(
+                output,
+                max_bytes
+                    .saturating_sub(call_id.as_deref().unwrap_or_default().len())
+                    .saturating_sub(name.as_deref().unwrap_or_default().len())
+                    .saturating_sub(namespace.as_deref().unwrap_or_default().len()),
+            ),
             internal_chat_message_metadata_passthrough: metadata.clone(),
         },
         ResponseItem::CustomToolCallOutput {
@@ -197,7 +326,12 @@ fn rewritten_output_for_context_window(
             id: id.clone(),
             call_id: call_id.clone(),
             name: name.clone(),
-            output: truncated_output_payload(output),
+            output: truncated_output_payload(
+                output,
+                max_bytes
+                    .saturating_sub(call_id.len())
+                    .saturating_sub(name.as_deref().unwrap_or_default().len()),
+            ),
             internal_chat_message_metadata_passthrough: metadata.clone(),
         },
         ResponseItem::ToolSearchOutput {
@@ -223,9 +357,12 @@ fn rewritten_output_for_context_window(
     })
 }
 
-fn truncated_output_payload(output: &FunctionCallOutputPayload) -> FunctionCallOutputPayload {
+fn truncated_output_payload(
+    output: &FunctionCallOutputPayload,
+    max_bytes: usize,
+) -> FunctionCallOutputPayload {
     FunctionCallOutputPayload {
-        body: FunctionCallOutputBody::Text(CONTEXT_WINDOW_TRUNCATED_OUTPUT_MESSAGE.to_string()),
+        body: clipped_output::body(output, max_bytes),
         success: output.success,
     }
 }

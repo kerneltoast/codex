@@ -180,7 +180,7 @@ impl LegacyRolloutCanonicalizer {
             }
             RolloutItem::EventMsg {
                 event: EventMsg::TurnAborted(mut event),
-                ..
+                metadata,
             } => {
                 if event.turn_id.is_none() {
                     event.turn_id = self.active_turn.as_ref().map(|turn| turn.id.clone());
@@ -196,7 +196,10 @@ impl LegacyRolloutCanonicalizer {
                 self.write_item(
                     writer,
                     &timestamp,
-                    RolloutItem::EventMsg(EventMsg::TurnAborted(event)),
+                    RolloutItem::EventMsg {
+                        event: EventMsg::TurnAborted(event),
+                        metadata,
+                    },
                 )
                 .await?;
             }

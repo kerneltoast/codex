@@ -114,7 +114,6 @@ async fn run_review_preserves_evidence_during_parent_compaction() {
             crate::context::world_state::WorldStateSnapshot::default(),
             /*rejected_audio_file_ids*/ Default::default(),
             crate::compact::CompactedHistoryMetadata {
-                input_goal_ids: Default::default(),
                 message: String::new(),
                 window_number,
                 window_ids,
@@ -123,7 +122,8 @@ async fn run_review_preserves_evidence_during_parent_compaction() {
                 reviewer_compaction_hash: Some("matching".to_owned()),
             },
         )
-        .await;
+        .await
+        .unwrap();
     let ((outcome, _), submitted_text) = tokio::join!(manager.review(prepared), async {
         let submission = rx_sub.recv().await.unwrap();
         let pending = reviewer_session

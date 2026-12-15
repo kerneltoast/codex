@@ -139,8 +139,14 @@ impl Submitted {
         let ((item, part), AudioReference::Inline { .. }) = candidates.next()? else {
             return None;
         };
-        let sequence = items[item].metadata.as_ref()?.history_sequence?;
-        (candidates.next().is_none() && sequence > sampled_through(items)).then_some((item, part))
+        let metadata = items[item].metadata.as_ref()?;
+        let sequence = metadata.history_sequence?;
+        let pending = if items[item].item.is_user_message() {
+            !metadata.sampled_user_media.audio
+        } else {
+            sequence > sampled_through(items)
+        };
+        (pending && candidates.next().is_none()).then_some((item, part))
     }
 }
 

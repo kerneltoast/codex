@@ -1,0 +1,1 @@
+This is a summary of the session before compaction. Use it to continue the work.

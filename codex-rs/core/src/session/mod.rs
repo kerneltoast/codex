@@ -28,6 +28,7 @@ use crate::agents_md_manager::SessionInstructions;
 use crate::attestation::AttestationProvider;
 use crate::compact;
 use crate::compact::CompactedHistoryMetadata;
+use crate::compact::user_history::QuoteProjection;
 use crate::config::ManagedFeatures;
 use crate::context::ContextualUserFragment;
 use crate::context::DeveloperInstructions;
@@ -534,9 +535,23 @@ pub(crate) enum ForkPersistence {
 /// Normal appends keep this generation; compaction and rollback start a new one.
 #[derive(Clone)]
 pub(crate) struct CompactionPrefix {
+    pub(crate) reply_order: Option<u64>,
     pub(crate) generation: u64,
     pub(crate) len: usize,
     pub(crate) auth_owner: Option<AuthOwner>,
+    pub(crate) world_state_revision: u64,
+}
+
+impl CompactionPrefix {
+    pub(crate) fn capture(history: &ContextManager, auth_owner: Option<AuthOwner>) -> Self {
+        Self {
+            generation: history.history_version(),
+            reply_order: history.latest_reply_order(),
+            len: history.annotated_items().len(),
+            world_state_revision: history.world_state_revision(),
+            auth_owner,
+        }
+    }
 }
 
 pub(crate) enum CompactedHistoryInstallation<'a> {
@@ -546,16 +561,22 @@ pub(crate) enum CompactedHistoryInstallation<'a> {
         turn_context: &'a TurnContext,
         started_item: &'a TurnItem,
     },
-    Complete(
-        CompactedHistoryMetadata,
-        Option<(&'a CompactionTraceContext, &'a ContextManager)>,
-    ),
+    Complete {
+        metadata: CompactedHistoryMetadata,
+        target: Option<&'a StepContext>,
+        trace: Option<(&'a CompactionTraceContext, &'a ContextManager)>,
+    },
     Prefix(PrefixCompactionInstallation<'a>),
 }
 
+#[cfg(test)]
 impl From<CompactedHistoryMetadata> for CompactedHistoryInstallation<'_> {
     fn from(metadata: CompactedHistoryMetadata) -> Self {
-        Self::Complete(metadata, None)
+        Self::Complete {
+            metadata,
+            target: None,
+            trace: None,
+        }
     }
 }
 
@@ -3014,7 +3035,7 @@ impl Session {
                 .record_item_started(item_id.to_owned(), started_at_ms)
                 .await;
         }
-        let metadata = if let EventMsg::TurnComplete(completed) = &msg
+        let mut metadata = if let EventMsg::TurnComplete(completed) = &msg
             && completed.error.is_some()
             && let Some(rejected) = turn_context.extension_data.remove::<RejectedAudioFileIds>()
         {
@@ -3031,6 +3052,11 @@ impl Session {
         } else {
             metadata
         };
+        if matches!(msg, EventMsg::TurnComplete(_) | EventMsg::TurnAborted(_))
+            && let Some(sequences) = turn::take_sampled_media(turn_context)
+        {
+            metadata.get_or_insert_default().sampled_user_media = sequences;
+        }
         if let EventMsg::Error(error) = &msg
             && error
                 .codex_error_info
@@ -5605,24 +5631,32 @@ impl Session {
         world_state_baseline: WorldStateSnapshot,
         rejected_audio_file_ids: std::collections::BTreeSet<String>,
         installation: impl Into<CompactedHistoryInstallation<'a>>,
-    ) -> bool {
+    ) -> CodexResult<bool> {
         let installation = installation.into();
-        let (compaction_model_hash, trace) = match &installation {
-            CompactedHistoryInstallation::Complete(metadata, trace) => {
-                (Some(&metadata.compaction_model_hash), *trace)
-            }
+        let (compaction_model_hash, trace, target) = match &installation {
+            CompactedHistoryInstallation::Complete {
+                metadata,
+                target,
+                trace,
+            } => (Some(&metadata.compaction_model_hash), *trace, *target),
             CompactedHistoryInstallation::Prefix(prefix) => {
-                (Some(&prefix.model_info.comp_hash), None)
+                (Some(&prefix.model_info.comp_hash), None, None)
             }
             // Audio compaction retains existing encrypted summaries and their producer hashes.
-            CompactedHistoryInstallation::AudioBudget { .. } => (None, None),
+            CompactedHistoryInstallation::AudioBudget { .. } => (None, None, None),
+        };
+        let budget = match target {
+            Some(step) => compact::user_history::ReplacementBudget::for_step(self, step).await,
+            None => None,
         };
         if let Some(compaction_model_hash) = compaction_model_hash
             && let Some(checkpoint) = items.iter_mut().rev().find(|envelope| {
-                matches!(
-                    envelope.item,
-                    ResponseItem::Compaction { .. } | ResponseItem::ContextCompaction { .. }
-                )
+                // A retained ciphertext belongs to its original producer
+                !envelope.is_always_retained()
+                    && matches!(
+                        envelope.item,
+                        ResponseItem::Compaction { .. } | ResponseItem::ContextCompaction { .. }
+                    )
             })
         {
             checkpoint
@@ -5639,8 +5673,7 @@ impl Session {
         };
         let (compacted_item, world_state_baseline, started_item) = {
             let mut state = self.state.lock().await;
-            let complete_replacement =
-                matches!(&installation, CompactedHistoryInstallation::Complete(..));
+            state.history.refresh_sampled_media(&mut items);
             let replacement = match installation {
                 CompactedHistoryInstallation::AudioBudget {
                     snapshot,
@@ -5648,14 +5681,16 @@ impl Session {
                     started_item,
                 } => {
                     if !state.history.same_audio_input(snapshot) {
-                        return false;
+                        return Ok(false);
+                    }
+                    if state.history.suppress_user_quotes() {
+                        items.retain(|entry| !compact::user_history::is_quote(entry));
                     }
                     let (window_number, window_ids) = state.advance_auto_compact_window();
                     CompactedHistoryReplacement {
                         items,
                         world_state_baseline,
                         metadata: CompactedHistoryMetadata {
-                            input_goal_ids: Default::default(),
                             message: String::new(),
                             window_number,
                             window_ids,
@@ -5666,10 +5701,29 @@ impl Session {
                         started_item: Some((turn_context, started_item)),
                     }
                 }
-                CompactedHistoryInstallation::Complete(metadata, _) => {
-                    let mut world_state_baseline = world_state_baseline;
-                    if let Some(previous) = state.history.world_state_baseline() {
-                        world_state_baseline.retain_input_context(previous);
+                CompactedHistoryInstallation::Complete { metadata, .. } => {
+                    let (items, world_state_baseline) = compaction_replacement::assemble_reset(
+                        &state,
+                        items,
+                        world_state_baseline,
+                        trace.map(|(_, input)| input),
+                    )?;
+                    // The rendered reset names the new window. Publish that
+                    // same ID only after checking the complete replacement.
+                    if target.is_some() {
+                        if metadata.window_ids.previous_window_id.as_ref()
+                            != Some(&state.auto_compact_window_ids().window_id)
+                        {
+                            return Err(CodexErr::TurnAborted);
+                        }
+                        if let Some(budget) = budget {
+                            budget.check_complete(
+                                &state.history,
+                                &items,
+                                &rejected_audio_file_ids,
+                            )?;
+                        }
+                        state.install_compaction_window(&metadata.window_ids);
                     }
                     CompactedHistoryReplacement {
                         items,
@@ -5684,8 +5738,10 @@ impl Session {
                         items,
                         world_state_baseline,
                         self.services.model_client.auth_owner(),
-                    ) else {
-                        return false;
+                        &rejected_audio_file_ids,
+                    )?
+                    else {
+                        return Ok(false);
                     };
                     replacement
                 }
@@ -5709,27 +5765,6 @@ impl Session {
                 .assign_prefix_ids(fresh.map(|entry| &mut entry.item));
             for envelope in &mut items {
                 self.assign_missing_response_item_id(&mut envelope.item);
-            }
-            // Goal edits are published outside the running task. Keep edits accepted after
-            // the compaction input snapshot, in their original order, after its replacement.
-            if complete_replacement {
-                let replacement_goal_ids = crate::context::UserGoalUpdate::message_ids(
-                    items.iter().map(|envelope| &envelope.item),
-                );
-                items.extend(
-                    state
-                        .history
-                        .annotated_items()
-                        .iter()
-                        .filter(|envelope| {
-                            crate::context::UserGoalUpdate::message_text(&envelope.item).is_some()
-                                && envelope.item.id().is_some_and(|id| {
-                                    !metadata.input_goal_ids.contains(id)
-                                        && !replacement_goal_ids.contains(id)
-                                })
-                        })
-                        .cloned(),
-                );
             }
             compact::user_history::preserve_exclusions(&state.history, &mut items);
             state.history.checkpoint_sampling(&mut items);
@@ -5797,7 +5832,7 @@ impl Session {
             let mut state = self.state.lock().await;
             state.queue_pending_session_start_source(codex_hooks::SessionStartSource::Compact);
         }
-        true
+        Ok(true)
     }
 
     fn preserve_parent_tool_declarations(&self) -> bool {
@@ -5904,13 +5939,15 @@ impl Session {
         world_state: &WorldState,
     ) -> (Vec<WorldStateUpdate>, WorldStateSnapshot) {
         let rendered = world_state.render_full_with_host_roster().await;
-        self.assemble_initial_context(step_context, rendered).await
+        self.assemble_initial_context(step_context, rendered, /*next_window*/ None)
+            .await
     }
 
     pub(crate) async fn assemble_initial_context(
         &self,
         step_context: &StepContext,
         (snapshot, updates): (WorldStateSnapshot, Vec<WorldStateUpdate>),
+        next_window: Option<AutoCompactWindowIds>,
     ) -> (Vec<WorldStateUpdate>, WorldStateSnapshot) {
         let turn_context = step_context.turn.as_ref();
         let mut developer_sections = Vec::<RenderedFragment>::with_capacity(8);
@@ -5921,7 +5958,7 @@ impl Session {
             let state = self.state.lock().await;
             (
                 state.session_configuration.session_source.clone(),
-                state.auto_compact_window_ids().clone(),
+                next_window.unwrap_or_else(|| state.auto_compact_window_ids().clone()),
             )
         };
         let separate_guardian_developer_message =
@@ -6264,6 +6301,11 @@ impl Session {
         )
     }
 
+    pub(crate) async fn plan_compaction_window(&self) -> (u64, AutoCompactWindowIds) {
+        self.state.lock().await.plan_compaction_window()
+    }
+
+    #[cfg(test)]
     pub(crate) async fn advance_auto_compact_window(&self) -> (u64, AutoCompactWindowIds) {
         let mut state = self.state.lock().await;
         state.advance_auto_compact_window()
@@ -6291,13 +6333,13 @@ impl Session {
         step_context: &StepContext,
         world_state: Arc<WorldState>,
         trace: &CompactionTraceContext,
-    ) {
+    ) -> CodexResult<()> {
         let turn_context = step_context.turn.as_ref();
         let history = self.clone_history().await;
-        let input_goal_ids = crate::context::UserGoalUpdate::message_ids(history.raw_items());
-        let mut retained_client_items = crate::compact_remote_v2::retained_client_items(
+        let mut retained_client_items = crate::compact_remote_v2::retained_client_items_with_budget(
             history.annotated_items(),
             &history.file_audio_durations,
+            crate::compact::summary::ChildCompactionBudget::for_step(step_context),
             ResponseItemEnvelope::is_always_retained,
             Some(&turn_context.config.features),
         );
@@ -6305,9 +6347,10 @@ impl Session {
             .retain(history.annotated_items(), &mut retained_client_items);
         // Resolve the roster before allocating a new context window.
         let rendered = world_state.render_full_with_host_roster().await;
-        let (window_number, window_ids) = self.state.lock().await.start_new_context_window();
-        let (context_updates, world_state_snapshot) =
-            self.assemble_initial_context(step_context, rendered).await;
+        let (window_number, window_ids) = self.plan_compaction_window().await;
+        let (context_updates, world_state_snapshot) = self
+            .assemble_initial_context(step_context, rendered, Some(window_ids.clone()))
+            .await;
         let context_items =
             crate::context_manager::updates::merge_world_state_updates(context_updates)
                 .into_iter()
@@ -6320,9 +6363,8 @@ impl Session {
             turn_context_item,
             world_state_snapshot,
             /*rejected_audio_file_ids*/ Default::default(),
-            CompactedHistoryInstallation::Complete(
-                CompactedHistoryMetadata {
-                    input_goal_ids,
+            CompactedHistoryInstallation::Complete {
+                metadata: CompactedHistoryMetadata {
                     message: String::new(),
                     window_number,
                     window_ids,
@@ -6330,11 +6372,13 @@ impl Session {
                     compaction_model_hash: None,
                     reviewer_compaction_hash: None,
                 },
-                Some((trace, &history)),
-            ),
+                target: Some(step_context),
+                trace: Some((trace, &history)),
+            },
         )
-        .await;
-        self.recompute_token_usage(turn_context).await;
+        .await?;
+        self.recompute_compacted_usage(step_context).await;
+        Ok(())
     }
 
     pub(crate) async fn reference_context_item(&self) -> Option<TurnContextItem> {
@@ -6708,6 +6752,24 @@ impl Session {
         usage: crate::client_common::SamplingUsage,
         context: TokenUsageContext,
     ) -> CodexResult<()> {
+        self.record_projected_usage(
+            turn_context,
+            settings,
+            usage,
+            context,
+            QuoteProjection::Absent,
+        )
+        .await
+    }
+
+    async fn record_projected_usage(
+        &self,
+        turn_context: &TurnContext,
+        settings: &ResolvedStepSettings,
+        usage: crate::client_common::SamplingUsage,
+        context: TokenUsageContext,
+        quotes: QuoteProjection,
+    ) -> CodexResult<()> {
         let token_info = if let Some(token_usage) = usage.provider.as_ref() {
             let model_context_window = settings.model_info.usable_context_window();
             let token_info = {
@@ -6719,10 +6781,11 @@ impl Session {
                     } => {
                         state.update_token_info_from_usage(
                             token_usage,
-                            turn_context.model_context_window(),
+                            &settings.model_info,
                             includes_reasoning,
                             input_item_count,
                         );
+                        state.history.record_quote_projection(quotes);
                         if matches!(
                             turn_context.config.model_auto_compact_token_limit_scope,
                             AutoCompactTokenLimitScope::BodyAfterPrefix
@@ -6751,6 +6814,13 @@ impl Session {
             }
             token_info
         } else {
+            // Without a receipt the previous measurement still describes the
+            // old projection. Remember only which window omitted the quotes.
+            if let TokenUsageContext::Sampling { .. } = context
+                && let QuoteProjection::Omitted { version } = quotes
+            {
+                self.state.lock().await.history.reject_user_quotes(version);
+            }
             None
         };
         let budget_result = self
@@ -6772,15 +6842,41 @@ impl Session {
     }
 
     pub(crate) async fn recompute_token_usage(&self, turn_context: &TurnContext) {
-        let history = self.clone_history().await;
         let base_instructions = self.get_base_instructions().await;
-        let Some(estimated_total_tokens) =
-            history.estimate_token_count_with_base_instructions(&base_instructions)
-        else {
-            return;
-        };
+        self.update_estimated_usage(
+            turn_context,
+            turn_context.model_context_window(),
+            |history| history.estimate_token_count_with_base_instructions(&base_instructions),
+        )
+        .await;
+    }
+
+    pub(crate) async fn recompute_compacted_usage(&self, step: &StepContext) {
+        let overhead = compact::user_history::replacement_overhead(self, step).await;
+        let model = &step.settings.model_info;
+        self.update_estimated_usage(&step.turn, model.usable_context_window(), |history| {
+            let costs = history.replacement_costs(
+                history.annotated_items(),
+                &model.input_modalities,
+                &Default::default(),
+            );
+            Some(costs.into_iter().fold(overhead?, i64::saturating_add))
+        })
+        .await;
+    }
+
+    async fn update_estimated_usage(
+        &self,
+        turn_context: &TurnContext,
+        model_context_window: Option<i64>,
+        estimate: impl FnOnce(&ContextManager) -> Option<i64>,
+    ) {
         {
             let mut state = self.state.lock().await;
+            let Some(estimated_total_tokens) = estimate(&state.history) else {
+                return;
+            };
+            let count = state.history.raw_items().len();
             let mut info = state.token_info().unwrap_or(TokenUsageInfo {
                 total_token_usage: TokenUsage::default(),
                 last_usage_includes_reasoning: None,
@@ -6798,21 +6894,19 @@ impl Session {
                 codex_rollout_budget_units: None,
             };
 
-            if let Some(model_context_window) = turn_context.model_context_window() {
+            if let Some(model_context_window) = model_context_window {
                 info.model_context_window = Some(model_context_window);
             }
 
             // The local estimate already includes every retained reasoning item.
             info.last_usage_includes_reasoning = Some(true);
-            state
-                .history
-                .set_estimated_token_info(info, history.raw_items().len());
+            state.history.set_estimated_token_info(info, count);
+            if turn_context.config.model_auto_compact_token_limit_scope
+                == AutoCompactTokenLimitScope::BodyAfterPrefix
+            {
+                state.set_auto_compact_window_estimated_prefill(estimated_total_tokens);
+            }
         }
-        self.set_auto_compact_window_estimated_prefill_for_scope(
-            turn_context,
-            estimated_total_tokens,
-        )
-        .await;
         self.send_token_count_event(turn_context).await;
     }
 

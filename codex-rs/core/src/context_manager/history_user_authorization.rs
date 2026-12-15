@@ -16,6 +16,7 @@ use crate::event_mapping::user_message_parts;
 use crate::guardian::GUARDIAN_MAX_ROOT_MESSAGE_TOKENS;
 use crate::guardian::guardian_truncate_text;
 use codex_history::CodexHarnessMetadata;
+use codex_history::GuardianHistoryCheckpoint;
 use codex_history::ReconciledRetainedContext;
 use codex_history::ResponseItemEnvelope;
 use codex_history::RetainedContext;
@@ -104,7 +105,11 @@ impl ContextManager {
             })
     }
 
-    pub(crate) fn restore_retained_context(&mut self, checkpoint: Option<&RetainedContext>) {
+    pub(crate) fn restore_retained_context(
+        &mut self,
+        checkpoint: Option<&RetainedContext>,
+        original_history: Option<&GuardianHistoryCheckpoint>,
+    ) {
         Arc::make_mut(&mut self.retained_context).restore(checkpoint, &self.items);
         let items = Arc::clone(&self.items);
         for envelope in items.iter().filter(|envelope| {
@@ -120,13 +125,17 @@ impl ContextManager {
                 RetainedMessageSource::Checkpoint,
             );
         }
-        if self.retain_inherited_user_messages
-            && !self.retained_context.has_inherited_user_messages()
-        {
-            // Worker checkpoints intentionally omit copied instructions. A standalone
-            // root adopts the surviving prefix without duplicating an adopted checkpoint.
-            let items = Arc::clone(&self.items);
-            for envelope in items.iter().filter(|envelope| {
+        if !self.retain_inherited_user_messages {
+            return;
+        }
+        // Workers don't adopt their parents' instructions. A standalone fork
+        // needs the inherited questions and replies in their original order.
+        let original = original_history.map(|history| history.0.as_slice());
+        for source in original.into_iter().chain([items.as_slice()]) {
+            if self.retained_context.has_inherited_user_messages() {
+                break;
+            }
+            for envelope in source.iter().filter(|envelope| {
                 envelope
                     .metadata
                     .as_ref()

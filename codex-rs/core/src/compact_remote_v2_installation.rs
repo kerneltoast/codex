@@ -2,13 +2,19 @@
 //! A rejected or still-over-budget prepared result may fall back to one foreground request.
 //! Prepared prefixes are validated by the history replacement primitive before mutation.
 
+use super::attempt::AttemptError;
 use super::*;
-use crate::compact::build_compaction_replacement_history;
 use crate::context::world_state::split_prefix_updates;
 use crate::context_manager::updates::merge_world_state_updates;
 use crate::session::CompactedHistoryInstallation;
 use crate::session::PrefixCompactionInstallation;
+use codex_protocol::error::CodexErrKind;
 use codex_rollout_trace::CompactionCheckpointTracePayload;
+use serde_json::json;
+
+#[path = "compact_remote_v2_diagnostics.rs"]
+mod diagnostics;
+use diagnostics::CompactionDiagnostics;
 
 #[cfg(test)]
 #[path = "compact_remote_v2_installation_tests.rs"]
@@ -89,9 +95,14 @@ async fn build_and_install_compaction(
     candidate: Option<BackgroundCompactionCandidate>,
 ) -> CodexResult<bool> {
     let turn_context = &step_context.turn;
+    let budget = crate::compact::summary::ChildCompactionBudget::for_step(replacement_step_context);
     if let Some(candidate) = &candidate
         && (candidate.model_info.slug != step_context.settings.model_info.slug
-            || candidate.model_info.comp_hash != step_context.settings.model_info.comp_hash)
+            || candidate.model_info.comp_hash != step_context.settings.model_info.comp_hash
+            || budget.is_some_and(|budget| {
+                estimate_item_token_count(&candidate.attempt.compaction_output)
+                    > budget.window_tokens as i64
+            }))
     {
         return Ok(false);
     }
@@ -100,6 +111,13 @@ async fn build_and_install_compaction(
         .cloned()
         .unwrap_or_else(|| TurnItem::ContextCompaction(ContextCompactionItem::new()));
     let compaction_id = compaction_item.id();
+    let mut diagnostics = CompactionDiagnostics::new(
+        sess,
+        turn_context,
+        compaction_id.as_str(),
+        compaction_metadata,
+        candidate.is_some(),
+    );
     let compaction_trace = sess.services.rollout_thread_trace.compaction_trace_context(
         turn_context.sub_id.as_str(),
         compaction_id.as_str(),
@@ -115,7 +133,7 @@ async fn build_and_install_compaction(
         sess.emit_turn_item_started(turn_context, &compaction_item)
             .await;
     }
-    let (attempt, compaction_turn_context, prefix) = if let Some(candidate) = candidate {
+    let (attempt, compaction_turn_context, prepared_prefix) = if let Some(candidate) = candidate {
         let mut attempt = candidate.attempt;
         if compaction_trace.is_enabled() {
             attempt.trace_input_history =
@@ -124,11 +142,7 @@ async fn build_and_install_compaction(
         (
             attempt,
             turn_context,
-            Some((
-                candidate.prefix,
-                candidate.model_info,
-                candidate.cutoff_world_state,
-            )),
+            Some((candidate.model_info, candidate.cutoff_world_state)),
         )
     } else {
         let mut request = crate::hook_runtime::sampling::SamplingRequest::new(
@@ -138,19 +152,39 @@ async fn build_and_install_compaction(
             &mut request,
             sess,
             step_context,
+            world_state,
             &compaction_trace,
             compaction_metadata,
             analytics_details,
-            RemoteCompactV2AttemptInput::Foreground(client_session.as_deref_mut()),
+            RemoteCompactV2AttemptInput::Foreground {
+                client: client_session.as_deref_mut(),
+                rejected_user_history: false,
+            },
+            budget,
         )
         .await;
         let (attempt, compaction_turn_context) = match attempt {
             Ok(attempt) => (attempt, turn_context),
-            Err(error) => {
+            Err(AttemptError::Terminal(error)) => {
+                diagnostics.failed(&error);
+                return Err(error);
+            }
+            Err(AttemptError::Initial {
+                error,
+                rejected_user_history,
+            }) => {
                 let fallback_turn_context = &replacement_step_context.turn;
                 if !should_retry_with_current_model(&error, turn_context, fallback_turn_context) {
+                    diagnostics.failed(&error);
                     return Err(error);
                 }
+                diagnostics.record(
+                    "compaction.model_fallback",
+                    json!({
+                        "error_kind": CodexErrKind::from(&error),
+                        "fallback_model": fallback_turn_context.model_info().slug,
+                    }),
+                );
                 sess.set_last_known_step_context(replacement_step_context)
                     .await;
                 let fallback_compaction_trace =
@@ -164,12 +198,18 @@ async fn build_and_install_compaction(
                     &mut request,
                     sess,
                     replacement_step_context,
+                    world_state,
                     &fallback_compaction_trace,
                     compaction_metadata,
                     analytics_details,
-                    RemoteCompactV2AttemptInput::Foreground(client_session),
+                    RemoteCompactV2AttemptInput::Foreground {
+                        client: client_session,
+                        rejected_user_history,
+                    },
+                    budget,
                 )
-                .await;
+                .await
+                .map_err(AttemptError::into_error);
                 record_model_fallback(
                     &sess.services.session_telemetry,
                     turn_context.model_info().slug.as_str(),
@@ -186,62 +226,127 @@ async fn build_and_install_compaction(
                                 &fallback_error,
                             ) =>
                     {
+                        diagnostics.failed(&fallback_error);
                         return Err(fallback_error);
                     }
-                    Err(_) => return Err(error),
+                    Err(_) => {
+                        diagnostics.failed(&error);
+                        return Err(error);
+                    }
                 }
             }
         };
         (attempt, compaction_turn_context, None)
     };
     let RemoteCompactV2Attempt {
+        structured_summary,
+        prefix,
+        fit,
         rejected_audio_file_ids,
-        input_goal_ids,
         trace_input_history,
         prompt_input,
         prompt_input_metadata,
         compaction_output,
+        selection,
         compaction_response_id,
         token_usage,
         owned_client_session: _owned_client_session,
     } = attempt;
-    if prefix.is_none()
+    let fit = (prepared_prefix.is_none() || fit.trimmed.0 > 0).then_some(fit);
+    diagnostics.summary_ready(&compaction_response_id, token_usage.as_ref(), fit.as_ref());
+    if prepared_prefix.is_none()
         && let Some(usage) = &token_usage
     {
         analytics_details.active_context_tokens_before = Some(usage.input_tokens);
     }
-    let (compacted_history, retained_images) = build_v2_compacted_history(
-        &ActiveInputContext::from_history(&sess.clone_history().await),
-        (prompt_input, prompt_input_metadata),
-        compaction_output,
-        sess.services.model_client.quotes_guardian_replies(),
-        sess.features().get(),
-        if sess.enabled(Feature::CompactionImageBudget) {
-            RetainedImageBudget::Enabled
-        } else {
-            RetainedImageBudget::Disabled
-        },
-        crate::session::file_audio::snapshot(sess).await.as_ref(),
-    );
-    let reviewer_compaction_hash = reviewer_compaction_hash(sess, turn_context).await;
-    let installed = if let Some((prefix, model_info, cutoff_world_state)) = prefix {
-        let (initial_context, world_state_baseline) = sess
-            .build_initial_context_with_world_state(replacement_step_context, &cutoff_world_state)
-            .await;
-        let (prefix_context, initial_context) = split_prefix_updates(initial_context);
-        let initial_context = merge_world_state_updates(initial_context)
-            .into_iter()
-            .map(ResponseItemEnvelope::new)
-            .collect();
-        sess.replace_compacted_history(
+    let image_budget = if sess.enabled(Feature::CompactionImageBudget) {
+        RetainedImageBudget::Enabled
+    } else {
+        RetainedImageBudget::Disabled
+    };
+    let audio_durations = crate::session::file_audio::snapshot(sess).await;
+    let (compacted_history, mut retained_images) = if structured_summary {
+        let items = compaction_input_envelopes(prompt_input, prompt_input_metadata);
+        build_structured_compacted_history(
+            &ActiveInputContext::from_history(&sess.clone_history().await),
+            &items,
+            compaction_output,
+            |item| should_retain_client_item(item, sess.features().get()),
+            None,
+            budget,
+            image_budget,
+            audio_durations.as_ref(),
+        )
+    } else if let Some(budget) = budget {
+        let input = compaction_input_envelopes(prompt_input, prompt_input_metadata);
+        let history = build_capped_child_history(
+            &ActiveInputContext::from_history(&sess.clone_history().await),
+            &input,
+            compaction_output,
+            budget,
+            RETAINED_MESSAGE_TOKEN_BUDGET,
+            &audio_durations,
+            |item| {
+                is_retained_for_remote_compaction_v2(
+                    item,
+                    sess.features().get(),
+                    sess.services.model_client.quotes_guardian_replies(),
+                )
+            },
+        );
+        let images = history
+            .iter()
+            .map(|item| retained_input_image_count(&item.item))
+            .sum();
+        (history, images)
+    } else {
+        build_v2_compacted_history(
+            &ActiveInputContext::from_history(&sess.clone_history().await),
+            (prompt_input, prompt_input_metadata),
+            compaction_output,
+            sess.services.model_client.quotes_guardian_replies(),
+            sess.features().get(),
+            image_budget,
+            audio_durations.as_ref(),
+        )
+    };
+
+    let (model_info, cutoff_world_state) = prepared_prefix
+        .as_ref()
+        .map(|(model, state)| (model.as_ref(), state.as_ref()))
+        .unwrap_or_else(|| (compaction_turn_context.model_info().as_ref(), world_state));
+    let (initial_context, world_state_baseline) = sess
+        .build_initial_context_with_world_state(replacement_step_context, cutoff_world_state)
+        .await;
+    let (prefix_context, initial_context) = split_prefix_updates(initial_context);
+    let initial_context = merge_world_state_updates(initial_context)
+        .into_iter()
+        .map(ResponseItemEnvelope::new)
+        .collect();
+    let installed = sess
+        .replace_compacted_history(
             compacted_history,
             replacement_step_context.to_turn_context_item(),
             world_state_baseline,
             rejected_audio_file_ids,
             CompactedHistoryInstallation::Prefix(PrefixCompactionInstallation {
                 prefix,
+                message: String::new(),
+                replacement_plan: selection.prepare(sess, replacement_step_context).await,
+                retained_images: Some(&mut retained_images),
+                clipped_output: fit.and_then(|fit| fit.clipped_output).filter(|_| {
+                    // Custom foreground summaries don't replay clipped results
+                    (structured_summary || prepared_prefix.is_some())
+                        && budget.is_none()
+                        && !crate::guardian::is_basic_session_source(
+                            &compaction_turn_context.session_source,
+                        )
+                        && compaction_turn_context.model_info().as_ref()
+                            == replacement_step_context.settings.model_info.as_ref()
+                }),
                 prefix_context,
                 initial_context,
+                prepared: prepared_prefix.is_some(),
                 window_prefix_ids: cutoff_world_state
                     .window_prefix_ids()
                     .chain(world_state.window_prefix_ids())
@@ -250,46 +355,22 @@ async fn build_and_install_compaction(
                     .full_context_excluded_section_ids()
                     .chain(cutoff_world_state.full_context_excluded_section_ids())
                     .collect(),
-                model_info: &model_info,
+                model_info,
                 compaction_response_id,
-                reviewer_compaction_hash,
+                reviewer_compaction_hash: None,
                 turn_context,
-                started_item: needs_start.then_some(&compaction_item),
+                started_item: (needs_start && (prepared_prefix.is_some() || defer_start))
+                    .then_some(&compaction_item),
             }),
         )
         .await
-    } else {
-        let (new_history, world_state_baseline) = build_compaction_replacement_history(
-            sess,
-            replacement_step_context,
-            world_state,
-            compacted_history,
-        )
-        .await;
-        let (window_number, window_ids) = sess.advance_auto_compact_window().await;
-        let installation = CompactedHistoryMetadata {
-            input_goal_ids,
-            message: String::new(),
-            window_number,
-            window_ids,
-            compaction_response_id: Some(compaction_response_id),
-            compaction_model_hash: compaction_turn_context.model_info().comp_hash.clone(),
-            reviewer_compaction_hash,
-        };
-        if needs_start && defer_start {
-            sess.emit_turn_item_started(turn_context, &compaction_item)
-                .await;
-        }
-        sess.replace_compacted_history(
-            new_history,
-            replacement_step_context.to_turn_context_item(),
-            world_state_baseline,
-            rejected_audio_file_ids,
-            installation,
-        )
-        .await
-    };
+        .inspect_err(|error| diagnostics.failed(error))?;
     if !installed {
+        if prepared_prefix.is_none() {
+            diagnostics.failed(&CodexErr::TurnAborted);
+            return Err(CodexErr::TurnAborted);
+        }
+        diagnostics.finished("candidate_rejected");
         return Ok(false);
     }
     // Rejected candidates must not supply analytics for a later foreground attempt.
@@ -311,28 +392,10 @@ async fn build_and_install_compaction(
             replacement_history: &replacement_history,
         });
     }
-    sess.recompute_token_usage(&replacement_step_context.turn)
+    sess.recompute_compacted_usage(replacement_step_context)
         .await;
     sess.emit_turn_item_completed(compaction_turn_context, compaction_item)
         .await;
+    diagnostics.finished("installed");
     Ok(true)
-}
-
-async fn reviewer_compaction_hash(sess: &Session, turn_context: &TurnContext) -> Option<String> {
-    if crate::context::GuardianContextMode::from_history(
-        sess.conversation_history_snapshot().await.as_ref(),
-    ) == crate::context::GuardianContextMode::Legacy
-        && let Some(review_turn) = sess.turn_context_for_sub_id(&turn_context.sub_id).await
-    {
-        // Previous-model compaction must remain compatible with the continuing turn's
-        // reviewer, including model changes accepted while compaction was running.
-        let mut review_context = crate::guardian::GuardianReviewContext::from(&review_turn);
-        review_context.model_info = review_turn.capture_current_model_info();
-        let (_, reviewer) = crate::guardian::resolve_review_model(sess, &review_context)
-            .await
-            .ok()?;
-        reviewer.comp_hash.clone()
-    } else {
-        None
-    }
 }

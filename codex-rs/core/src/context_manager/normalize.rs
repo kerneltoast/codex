@@ -230,6 +230,7 @@ pub(crate) fn remove_orphan_outputs(items: &mut Vec<ResponseItemEnvelope>) {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn remove_corresponding_for(items: &mut Vec<ResponseItemEnvelope>, item: &ResponseItem) {
     if let Some(key) = call_key(item) {
         remove_first_matching(items, |candidate| output_key(candidate) == Some(key));
@@ -247,6 +248,7 @@ pub(crate) fn remove_corresponding_for(items: &mut Vec<ResponseItemEnvelope>, it
     }
 }
 
+#[cfg(test)]
 fn remove_first_matching<F>(items: &mut Vec<ResponseItemEnvelope>, predicate: F)
 where
     F: Fn(&ResponseItem) -> bool,
@@ -261,16 +263,26 @@ pub(crate) fn strip_unsupported_media(
     input_modalities: &[InputModality],
     items: &mut [ResponseItemEnvelope],
 ) {
+    project_media(
+        input_modalities,
+        items.iter_mut().map(|entry| &mut entry.item),
+    );
+}
+
+pub(crate) fn project_media<'a>(
+    input_modalities: &[InputModality],
+    items: impl Iterator<Item = &'a mut ResponseItem>,
+) {
     let supports_images = input_modalities.contains(&InputModality::Image);
     let supports_audio = input_modalities.contains(&InputModality::Audio);
     if supports_images && supports_audio {
         return;
     }
 
-    for envelope in items {
-        match &mut envelope.item {
+    for item in items {
+        match item {
             ResponseItem::Message { .. } => {
-                let Some(mut content) = to_annotated_content(&mut envelope.item) else {
+                let Some(mut content) = to_annotated_content(item) else {
                     continue;
                 };
                 for part in &mut content {
@@ -285,7 +297,7 @@ pub(crate) fn strip_unsupported_media(
                     };
                     *part = replacement.render_fragment().into_parts().1;
                 }
-                let _ = set_annotated_content(&mut envelope.item, content);
+                let _ = set_annotated_content(item, content);
             }
             ResponseItem::FunctionCallOutput { output, .. }
             | ResponseItem::CustomToolCallOutput { output, .. } => {

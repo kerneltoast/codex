@@ -88,8 +88,14 @@ fn required_for_turn(entry: &ResponseItemEnvelope, turn_start: u64, sampled: u64
     let Some(sequence) = entry.metadata.as_ref().and_then(|m| m.history_sequence) else {
         return true;
     };
-    sequence > turn_start
-        && (matches!(entry.item, ResponseItem::Message { .. }) || sequence > sampled)
+    // A restart doesn't mean that an older upload reached the model
+    (entry.item.is_user_message()
+        && !entry
+            .metadata
+            .as_ref()
+            .is_some_and(|m| m.sampled_user_media.audio))
+        || (sequence > turn_start
+            && (matches!(entry.item, ResponseItem::Message { .. }) || sequence > sampled))
 }
 
 struct Clip {
@@ -207,7 +213,14 @@ pub(crate) fn request_exceeds_budget(
 }
 
 pub(crate) fn trim_request(input: &mut Vec<ResponseItemEnvelope>, durations: &FileAudioDurations) {
-    let edits = excess_audio(input.iter().map(|item| &item.item), durations, |_| false);
+    let edits = excess_audio(input.iter().map(|item| &item.item), durations, |i| {
+        let entry = &input[i];
+        entry.item.is_user_message()
+            && !entry
+                .metadata
+                .as_ref()
+                .is_some_and(|m| m.sampled_user_media.audio)
+    });
     apply_edits(input, edits);
 }
 
@@ -308,6 +321,7 @@ pub(crate) async fn install_checkpoint(
             installation,
         )
         .await
+        .unwrap_or(false)
     {
         return false;
     }

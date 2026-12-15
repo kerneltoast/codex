@@ -17,6 +17,61 @@ use codex_utils_output_truncation::approx_token_count;
 use codex_utils_output_truncation::approx_tokens_from_byte_count_i64;
 use codex_utils_output_truncation::truncate_text;
 
+/// Preserve original media and its adjacent labels without replaying the
+/// conversation text that the structured summary replaces.
+pub(crate) fn retain_message_media(
+    envelope: &mut ResponseItemEnvelope,
+    omit: codex_history::SampledUserMedia,
+) {
+    let codex_protocol::models::ResponseItem::Message { content, .. } = &envelope.item else {
+        return;
+    };
+    let mut keep = vec![false; content.len()];
+    for (i, part) in content.iter().enumerate() {
+        let retain = match part {
+            ContentItem::InputImage { .. } => !omit.images,
+            ContentItem::InputAudio { .. } => !omit.audio,
+            _ => false,
+        };
+        if !retain {
+            continue;
+        }
+        keep[i] = true;
+        if i > 0
+            && let ContentItem::InputText { text } = &content[i - 1]
+            && is_opening_media_label(text, part)
+        {
+            keep[i - 1] = true;
+        }
+        if let Some(ContentItem::InputText { text }) = content.get(i + 1)
+            && is_closing_media_label(text, part)
+        {
+            keep[i + 1] = true;
+        }
+    }
+    if keep.iter().all(|keep| *keep) {
+        return;
+    }
+    let Some(content) = to_annotated_content(&mut envelope.item) else {
+        return;
+    };
+    let retained = content
+        .into_iter()
+        .zip(keep)
+        .filter_map(|(part, keep)| keep.then_some(part))
+        .collect();
+    set_annotated_content(&mut envelope.item, retained);
+    let meta = envelope.metadata.get_or_insert_default();
+    meta.mark_retained_sources_incomplete();
+    if omit.images {
+        meta.image_replay_sources.clear();
+    }
+    if omit.audio {
+        meta.inline_audio_transcripts.clear();
+        retain_referenced_audio_transcripts(envelope);
+    }
+}
+
 pub(super) fn content_item_token_count(
     item: &ContentItem,
     image_budget: RetainedImageBudget,
@@ -34,6 +89,11 @@ pub(super) fn content_item_token_count(
         ContentItem::InputAudio {
             audio: AudioReference::File { file_id },
         } => audio_durations.tokens(file_id),
+        ContentItem::InputAudio {
+            audio: audio @ AudioReference::Inline { .. },
+        } if image_budget == RetainedImageBudget::CappedWindow => {
+            codex_utils_audio::estimate_tool_audio_tokens(audio)
+        }
         ContentItem::InputAudio {
             audio: AudioReference::Inline { .. },
         } => 0,

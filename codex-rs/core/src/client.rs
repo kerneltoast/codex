@@ -1544,7 +1544,7 @@ impl ModelClient {
             model: model_info.slug.clone(),
             input,
             tools,
-            tool_choice: "auto".to_string(),
+            tool_choice: prompt.tool_choice.as_str().to_string(),
             parallel_tool_calls: prompt.parallel_tool_calls && !model_info.use_responses_lite,
             reasoning: Some(reasoning),
             store: false,
@@ -3478,7 +3478,8 @@ impl OpenedModelResponse {
     ) -> Result<SamplingStream> {
         let mut delivery = ResponseDelivery::new(attempt, settlement, self.wait_for_output)
             .with_api_cost(self.tracking.request.take());
-        delivery.track_dispatch(self.tracking.delivery_started(), self.stream.meter.clone());
+        let meter = self.stream.meter.clone();
+        delivery.track_dispatch(self.tracking.delivery_started(), meter.clone());
         let routing_affinity = self.stream.routing_affinity.take();
         let request_id = self.stream.upstream_request_id.take();
         let interrupt = self.stream.interrupt.take();
@@ -3541,6 +3542,7 @@ impl OpenedModelResponse {
             delivery,
         );
         stream.interrupt = interrupt;
+        stream.meter = meter;
         stream.routing_affinity = routing_affinity;
         Ok(stream)
     }
@@ -3748,6 +3750,7 @@ where
     });
 
     SamplingStream {
+        meter: Default::default(),
         upstream_request_id: request_id,
         routing_affinity: None,
         rx_event,

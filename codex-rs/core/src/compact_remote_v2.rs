@@ -14,15 +14,17 @@ use crate::client_common::ResponseEvent;
 use crate::client_common::SamplingEvent;
 use crate::client_common::SamplingStream;
 use crate::client_common::SamplingUsage;
-use crate::compact::CompactedHistoryMetadata;
 use crate::compact::CompactionAnalyticsAttempt;
 use crate::compact::CompactionAnalyticsDetails;
 use crate::compact::compaction_status_from_result;
+use crate::compact::summary::ChildCompactionBudget;
+use crate::compact::summary::SummaryOutput;
 use crate::compact_model_fallback::record_model_fallback;
 use crate::compact_model_fallback::should_retry_with_current_model;
 use crate::compact_pending_input::MAX_RETAINED_AGENT_MESSAGE_TOKENS;
-use crate::compact_pending_input::is_retained_pending_mail;
+use crate::compact_pending_input::PendingInput;
 use crate::compact_remote_history::newest_history_item_groups;
+use crate::context::CompactionSummary;
 use crate::context::world_state::ActiveInputContext;
 use crate::context::world_state::WorldState;
 use crate::context_manager::estimate_item_token_count;
@@ -37,7 +39,6 @@ use crate::responses_retry::ResponsesStreamRequest;
 use crate::responses_retry::ResponsesStreamRetryState;
 use crate::responses_retry::handle_response_stream_error;
 use crate::responses_retry::terminal_error_event;
-use crate::session::RequestEffortUsage;
 use crate::session::SamplingInterrupt;
 use crate::session::session::Session;
 use crate::session::step_context::StepContext;
@@ -91,11 +92,18 @@ use installation::run_compaction;
 #[path = "compact_remote_v2_media.rs"]
 mod media;
 pub(crate) use media::media_range;
+pub(crate) use media::retain_message_media;
+
+#[path = "compact_remote_v2_structured_history.rs"]
+mod structured_history;
+pub(crate) use structured_history::build_capped_child_history;
+pub(crate) use structured_history::build_structured_compacted_history;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum RetainedImageBudget {
+pub(crate) enum RetainedImageBudget {
     Disabled,
     Enabled,
+    CappedWindow,
 }
 
 pub(crate) const RETAINED_MESSAGE_TOKEN_BUDGET: usize = 64_000;
@@ -136,7 +144,7 @@ pub(crate) async fn run_inline_remote_auto_compact_task(
     let compaction_metadata = CompactionTurnMetadata::new(
         CompactionTrigger::Auto,
         reason,
-        CompactionImplementation::ResponsesCompactionV2,
+        CompactionImplementation::Responses,
         phase,
     );
     run_remote_compact_task_inner(
@@ -160,7 +168,7 @@ pub(crate) async fn run_remote_compact_task(
     let compaction_metadata = CompactionTurnMetadata::new(
         CompactionTrigger::Manual,
         CompactionReason::UserRequested,
-        CompactionImplementation::ResponsesCompactionV2,
+        CompactionImplementation::Responses,
         CompactionPhase::StandaloneTurn,
     );
     run_remote_compact_task_inner(
@@ -301,7 +309,7 @@ async fn run_remote_compact_task_inner(
 }
 
 struct RemoteCompactionV2Output {
-    compaction_output: ResponseItem,
+    compaction_output: SummaryOutput,
     response_id: String,
     token_usage: Option<TokenUsage>,
 }
@@ -313,6 +321,7 @@ async fn run_remote_compaction_request_v2(
     prompt: &Arc<Prompt>,
     responses_metadata: &CodexResponsesMetadata,
     transport: &mut CompactionRequestTransport<'_>,
+    request_effort: Option<&codex_protocol::openai_models::ReasoningEffort>,
     submitted_audio: Option<&crate::context_manager::rejected_audio::SubmittedFileAudio>,
 ) -> CodexResult<RemoteCompactionV2Output> {
     let turn_context = &step_context.turn;
@@ -320,9 +329,6 @@ async fn run_remote_compaction_request_v2(
         CompactionRequestTransport::Background(turn_state, auth_owner) => {
             let settings = &step_context.settings;
             let cancellation = crate::session::async_compaction::shutdown_cancellation(sess).await;
-            let effort = sess
-                .reasoning_effort_for_request(settings, RequestEffortUsage::Compaction)
-                .await;
             let trace = InferenceTraceContext::disabled();
             // Replay the routing token without letting this request change foreground routing.
             let mut turn_state = ResponsesTurnState::new(auth_owner.clone(), turn_state.clone());
@@ -335,7 +341,7 @@ async fn run_remote_compaction_request_v2(
                 &settings.model_info,
                 &step_context.session_telemetry,
                 SamplingOptions {
-                    reasoning_effort: effort,
+                    reasoning_effort: request_effort.cloned(),
                     selected_reasoning_effort: settings.effective_reasoning_effort(),
                     reasoning_summary: settings.reasoning_summary,
                     service_tier: settings.service_tier.clone(),
@@ -373,9 +379,7 @@ async fn run_remote_compaction_request_v2(
             &settings.model_info,
             &turn_context.session_telemetry,
             SamplingOptions {
-                reasoning_effort: sess
-                    .reasoning_effort_for_request(settings, RequestEffortUsage::Compaction)
-                    .await,
+                reasoning_effort: request_effort.cloned(),
                 selected_reasoning_effort: settings.effective_reasoning_effort(),
                 reasoning_summary: settings.reasoning_summary,
                 service_tier: step_context.settings.service_tier.clone(),
@@ -445,9 +449,7 @@ async fn collect_compaction_output(
     mut stream: SamplingStream,
     request_kind: CompactionRequestKind<'_>,
 ) -> CodexResult<RemoteCompactionV2Output> {
-    let mut output_item_count = 0usize;
-    let mut compaction_count = 0usize;
-    let mut compaction_output = None;
+    let mut output = Vec::new();
     let mut completed_response_id = None;
     let mut completed_token_usage = None;
     loop {
@@ -513,15 +515,7 @@ async fn collect_compaction_output(
             }
         };
         match event {
-            ResponseEvent::OutputItemDone(item) => {
-                output_item_count += 1;
-                if let ResponseItem::Compaction { .. } = item {
-                    compaction_count += 1;
-                    if compaction_output.is_none() {
-                        compaction_output = Some(item);
-                    }
-                }
-            }
+            ResponseEvent::OutputItemDone(item) => output.push(item),
             ResponseEvent::Completed {
                 response_id,
                 token_usage,
@@ -582,17 +576,8 @@ async fn collect_compaction_output(
         ));
     };
 
-    if compaction_count != 1 {
-        return Err(CodexErr::Fatal(format!(
-            "remote compaction v2 expected exactly one compaction output item, got {compaction_count} from {output_item_count} output items"
-        )));
-    }
-
-    let Some(compaction_output) = compaction_output else {
-        unreachable!("compaction output must exist when count is exactly one");
-    };
     Ok(RemoteCompactionV2Output {
-        compaction_output,
+        compaction_output: SummaryOutput::new(output),
         response_id,
         token_usage: completed_token_usage,
     })
@@ -607,62 +592,73 @@ fn build_v2_compacted_history(
     image_budget: RetainedImageBudget,
     audio_durations: &FileAudioDurations,
 ) -> (Vec<ResponseItemEnvelope>, usize) {
-    debug_assert_eq!(prompt_input.len(), prompt_input_metadata.len());
-    let prompt_input = prompt_input
-        .into_iter()
-        .zip(prompt_input_metadata)
-        .map(|(item, metadata)| ResponseItemEnvelope { item, metadata })
-        .collect::<Vec<_>>();
-    let no_file_error_sources =
-        crate::context_manager::rejected_audio::checkpoint_input_has_no_file_error_sources(
-            &prompt_input,
-        );
-    let pending_sequence = crate::compact_pending_input::pending_mail_sequence(&prompt_input);
-    let mut selected = select_retained_items(
+    let prompt_input = compaction_input_envelopes(prompt_input, prompt_input_metadata);
+    let mut remaining = RETAINED_MESSAGE_TOKEN_BUDGET;
+    let pending = PendingInput::reserve(&prompt_input, false, &mut remaining, audio_durations);
+    let selected = select_retained_items(
         &prompt_input,
-        |item| {
-            is_retained_for_remote_compaction_v2(item, features, quote_guardian_replies)
-                || pending_sequence.is_some_and(|first| is_retained_pending_mail(item, first))
+        |position, item| {
+            !pending.contains(position)
+                && is_retained_for_remote_compaction_v2(item, features, quote_guardian_replies)
         },
         ResponseItemEnvelope::is_always_retained,
-        RETAINED_MESSAGE_TOKEN_BUDGET,
+        remaining,
         image_budget,
         audio_durations,
     );
-    active.retain(&prompt_input, &mut selected);
-    let retained = selected.into_values().collect::<Vec<_>>();
+    let retained = pending.finish(active, &prompt_input, selected, compaction_output);
     let retained_image_count = retained
         .iter()
         .map(|envelope| retained_input_image_count(&envelope.item))
-        .sum::<usize>();
-    let mut checkpoint = ResponseItemEnvelope::new(compaction_output);
-    if no_file_error_sources {
-        checkpoint
-            .metadata
-            .get_or_insert_default()
-            .compaction_without_file_error_sources = true;
-    }
-    let retained =
-        crate::compact_pending_input::insert_summary(retained, checkpoint, pending_sequence);
+        .sum();
     (retained, retained_image_count)
 }
 
-/// Select pins for the destination, plus configured client items on a window reset.
+fn compaction_input_envelopes(
+    input: Vec<ResponseItem>,
+    metadata: Vec<Option<CodexHarnessMetadata>>,
+) -> Vec<ResponseItemEnvelope> {
+    debug_assert_eq!(input.len(), metadata.len());
+    input
+        .into_iter()
+        .zip(metadata)
+        .map(|(item, metadata)| ResponseItemEnvelope { item, metadata })
+        .collect()
+}
+
+/// Select pins for the destination, plus configured client items on a window reset
 pub(crate) fn retained_client_items(
     items: &[ResponseItemEnvelope],
     audio_durations: &FileAudioDurations,
     is_pinned: fn(&ResponseItemEnvelope) -> bool,
     window_features: Option<&Features>,
 ) -> BTreeMap<usize, ResponseItemEnvelope> {
+    retained_client_items_with_budget(items, audio_durations, None, is_pinned, window_features)
+}
+
+pub(crate) fn retained_client_items_with_budget(
+    items: &[ResponseItemEnvelope],
+    audio_durations: &FileAudioDurations,
+    budget: Option<ChildCompactionBudget>,
+    is_pinned: fn(&ResponseItemEnvelope) -> bool,
+    window_features: Option<&Features>,
+) -> BTreeMap<usize, ResponseItemEnvelope> {
+    let (tokens, media) = match budget {
+        Some(budget) => (
+            budget.retained_tokens(0).min(RETAINED_MESSAGE_TOKEN_BUDGET),
+            RetainedImageBudget::CappedWindow,
+        ),
+        None => (RETAINED_MESSAGE_TOKEN_BUDGET, RetainedImageBudget::Disabled),
+    };
     select_retained_items(
         items,
-        |item| {
+        |_, item| {
             is_pinned(item)
                 || window_features.is_some_and(|features| should_retain_client_item(item, features))
         },
         is_pinned,
-        RETAINED_MESSAGE_TOKEN_BUDGET,
-        RetainedImageBudget::Disabled,
+        tokens,
+        media,
         audio_durations,
     )
 }
@@ -688,6 +684,9 @@ fn is_retained_for_remote_compaction_v2(
     features: &Features,
     quote_guardian_replies: bool,
 ) -> bool {
+    if CompactionSummary::is_item(&envelope.item) {
+        return false;
+    }
     if should_retain_client_item(envelope, features) {
         return true;
     }
@@ -734,7 +733,7 @@ fn is_retained_for_remote_compaction_v2(
     }
 }
 
-fn retained_input_image_count(item: &ResponseItem) -> usize {
+pub(crate) fn retained_input_image_count(item: &ResponseItem) -> usize {
     if let ResponseItem::FunctionCallOutput { output, .. } = item
         && let FunctionCallOutputBody::ContentItems(content) = &output.body
     {
@@ -753,6 +752,7 @@ fn retained_input_image_count(item: &ResponseItem) -> usize {
         .count()
 }
 
+#[cfg(test)]
 pub(crate) fn truncate_retained_messages_for_remote_compaction(
     active: &ActiveInputContext<'_>,
     items: Vec<ResponseItemEnvelope>,
@@ -768,6 +768,7 @@ pub(crate) fn truncate_retained_messages_for_remote_compaction(
     )
 }
 
+#[cfg(test)]
 fn truncate_retained_messages(
     active: &ActiveInputContext<'_>,
     items: Vec<ResponseItemEnvelope>,
@@ -777,7 +778,7 @@ fn truncate_retained_messages(
 ) -> Vec<ResponseItemEnvelope> {
     let mut selected = select_retained_items(
         &items,
-        |item| !active.contains(item),
+        |_, item| !active.contains(item),
         ResponseItemEnvelope::is_always_retained,
         max_tokens,
         image_budget,
@@ -790,7 +791,7 @@ fn truncate_retained_messages(
 /// Keep explicit pins whole, spend the carryover budget newest first, and restore source order.
 fn select_retained_items(
     items: &[ResponseItemEnvelope],
-    should_retain: impl Fn(&ResponseItemEnvelope) -> bool,
+    should_retain: impl Fn(usize, &ResponseItemEnvelope) -> bool,
     is_pinned: fn(&ResponseItemEnvelope) -> bool,
     max_tokens: usize,
     image_budget: RetainedImageBudget,
@@ -801,7 +802,7 @@ fn select_retained_items(
     for group in newest_history_item_groups(items, is_pinned) {
         if is_pinned(group.source)
             && group.source.has_explicit_retention_pin()
-            && should_retain(group.source)
+            && should_retain(group.source_position, group.source)
         {
             group.keep(&mut selected, group.source.clone());
         }
@@ -810,18 +811,22 @@ fn select_retained_items(
         if remaining == 0 {
             break;
         }
-        if selected.contains_key(&group.source_position) || !should_retain(group.source) {
+        if selected.contains_key(&group.source_position)
+            || !should_retain(group.source_position, group.source)
+        {
             continue;
         }
 
-        let charge_full_item =
-            is_pinned(group.source) || is_client_authored_developer_message(group.source);
-        let image_budget = if charge_full_item {
+        let charge_full_item = image_budget == RetainedImageBudget::CappedWindow
+            || is_pinned(group.source)
+            || is_client_authored_developer_message(group.source);
+        let image_budget = if charge_full_item && image_budget != RetainedImageBudget::CappedWindow
+        {
             RetainedImageBudget::Disabled
         } else {
             image_budget
         };
-        let has_budgeted_image = image_budget == RetainedImageBudget::Enabled
+        let has_budgeted_image = image_budget != RetainedImageBudget::Disabled
             && retained_input_image_count(&group.source.item) > 0;
         let has_file_audio = matches!(&group.source.item, ResponseItem::Message { content, .. }
         if content.iter().any(|part| matches!(part, ContentItem::InputAudio {
@@ -1105,6 +1110,7 @@ mod tests {
         }
         drop(tx_event);
         SamplingStream {
+            meter: Default::default(),
             upstream_request_id: None,
             routing_affinity: None,
             rx_event,
@@ -1219,7 +1225,7 @@ mod tests {
 
         assert_eq!(
             raw(history),
-            vec![message("user", "user", /*phase*/ None), hook, output]
+            vec![output, message("user", "user", /*phase*/ None), hook]
         );
     }
 
@@ -1274,18 +1280,12 @@ mod tests {
                 &FileAudioDurations::default(),
             );
             let mut expected = vec![
+                CompactionSummary::envelope(output.clone()),
                 ResponseItemEnvelope {
                     item: retained.clone(),
                     metadata: Some(CodexHarnessMetadata::default()),
                 },
                 ResponseItemEnvelope::new(generated_notice.clone()),
-                ResponseItemEnvelope {
-                    item: output.clone(),
-                    metadata: Some(CodexHarnessMetadata {
-                        compaction_without_file_error_sources: true,
-                        ..Default::default()
-                    }),
-                },
             ];
             if enabled {
                 expected.insert(
@@ -1331,7 +1331,7 @@ mod tests {
         ] {
             let selected = select_retained_items(
                 &items,
-                destination,
+                |_, item| destination(item),
                 destination,
                 /*max_tokens*/ 0,
                 RetainedImageBudget::Disabled,
@@ -1382,7 +1382,7 @@ mod tests {
 
         let (history, _) = build_without_metadata(input, output.clone());
 
-        assert_eq!(raw(history), vec![old, new, output]);
+        assert_eq!(raw(history), vec![output, old, new]);
     }
 
     #[test]
@@ -1915,7 +1915,7 @@ mod tests {
         .await
         .expect("compaction should be collected");
 
-        assert_eq!(output.compaction_output, compaction);
+        assert_eq!(output.compaction_output.answer_items(), &[compaction]);
         assert_eq!(output.response_id, "resp-compact");
         let event = rx.recv().await.expect("raw response completion");
         let EventMsg::RawResponseCompleted(completed) = event.msg else {

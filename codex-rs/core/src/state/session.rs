@@ -4,6 +4,7 @@ use codex_protocol::dynamic_tools::DynamicToolSpec;
 use codex_protocol::models::BaseInstructionsProvenance;
 #[cfg(test)]
 use codex_protocol::models::ResponseItem;
+use codex_protocol::openai_models::CatalogModel;
 use codex_protocol::openai_models::ReasoningEffort;
 use std::collections::BTreeSet;
 use std::collections::HashSet;
@@ -407,13 +408,13 @@ impl SessionState {
     pub(crate) fn update_token_info_from_usage(
         &mut self,
         usage: &TokenUsage,
-        model_context_window: Option<i64>,
+        model: &Arc<CatalogModel>,
         includes_reasoning: bool,
         input_item_count: usize,
     ) {
-        self.history.update_token_info(
+        self.history.update_token_info_from_sampling(
             usage,
-            model_context_window,
+            model,
             includes_reasoning,
             input_item_count,
         );
@@ -472,10 +473,14 @@ impl SessionState {
         self.auto_compact_window.take_new_context_window_request()
     }
 
-    pub(crate) fn start_new_context_window(&mut self) -> (u64, AutoCompactWindowIds) {
-        let window = self.advance_auto_compact_window();
-        self.auto_compact_window.clear_prefill();
-        window
+    pub(crate) fn plan_compaction_window(&self) -> (u64, AutoCompactWindowIds) {
+        self.auto_compact_window
+            .clone()
+            .advance(self.history.context_ids().next_window())
+    }
+
+    pub(crate) fn install_compaction_window(&mut self, ids: &AutoCompactWindowIds) {
+        self.auto_compact_window.advance(ids.window_id.clone());
     }
 
     pub(crate) fn token_info(&self) -> Option<TokenUsageInfo> {

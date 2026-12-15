@@ -3963,7 +3963,9 @@ async fn deferred_executor_compaction_preserves_then_updates_environment_once() 
             );
             config.model_provider.name = "OpenAI (test)".to_string();
             config.compact_prompt = Some(SUMMARIZATION_PROMPT.to_string());
-            config.model_context_window = Some(100);
+            // Trigger compaction at 90 tokens without limiting the complete
+            // next request, including tools, to that size.
+            config.model_context_window = Some(100_000);
             config.model_auto_compact_token_limit = Some(90);
         });
     let test = expect_startup(builder.build(&server)).await;

@@ -4072,7 +4072,8 @@ async fn start_new_context_window_persists_checkpoint_state(clear_tools: bool) {
             world_state,
             &codex_rollout_trace::CompactionTraceContext::disabled(),
         )
-        .await;
+        .await
+        .unwrap();
 
     let live_history = session.clone_history().await;
     assert_eq!(
@@ -6013,7 +6014,6 @@ async fn settings_checkpoint_waits_for_accepted_settings_persistence() {
             WorldStateSnapshot::default(),
             /*rejected_audio_file_ids*/ Default::default(),
             CompactedHistoryMetadata {
-                input_goal_ids: Default::default(),
                 message: "summary".to_string(),
                 window_number,
                 window_ids,
@@ -6049,7 +6049,7 @@ async fn settings_checkpoint_waits_for_accepted_settings_persistence() {
     assert_ne!(committed, restored);
     drop(refresh_guard);
     update.await.expect("accepted settings update");
-    checkpoint.await;
+    checkpoint.await.unwrap();
     settings_checkpoint
         .await
         .expect("checkpoint current settings");
@@ -6242,7 +6242,6 @@ async fn compaction_persists_resume_metadata_and_companion_records() {
         .record_started_turn(&turn_context.sub_id, Some(turn_context.attribution()))
         .await;
     let input = session.clone_history().await;
-    let input_goal_ids = crate::context::UserGoalUpdate::message_ids(input.raw_items());
     let bundle = tempfile::tempdir().unwrap();
     let thread = session.thread_id().to_string();
     let writer = codex_rollout_trace::TraceWriter::create(
@@ -6279,9 +6278,8 @@ async fn compaction_persists_resume_metadata_and_companion_records() {
             turn_context_baseline.clone(),
             world_state.render_full().0,
             /*rejected_audio_file_ids*/ Default::default(),
-            CompactedHistoryInstallation::Complete(
-                CompactedHistoryMetadata {
-                    input_goal_ids,
+            CompactedHistoryInstallation::Complete {
+                metadata: CompactedHistoryMetadata {
                     message: String::new(),
                     window_number,
                     window_ids,
@@ -6289,10 +6287,12 @@ async fn compaction_persists_resume_metadata_and_companion_records() {
                     compaction_model_hash: None,
                     reviewer_compaction_hash: None,
                 },
-                Some((&trace, &input)),
-            ),
+                target: None,
+                trace: Some((&trace, &input)),
+            },
         )
-        .await;
+        .await
+        .unwrap();
     let live_history = session.clone_history().await.annotated_items().to_vec();
     assert_eq!(&live_history[1..], &[accepted_goal]);
 

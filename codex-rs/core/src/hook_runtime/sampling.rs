@@ -23,6 +23,7 @@ use codex_protocol::protocol::HookExecutionMode;
 use codex_protocol::protocol::HookRunStatus;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::time::Instant;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -41,8 +42,26 @@ impl SamplingRequest {
             id: Uuid::new_v4(),
             attempts: 0,
             kind,
-            output_started: None,
+            // Compaction can retry without optional context on overflow. Don't
+            // change the request once the provider starts answering.
+            output_started: matches!(
+                kind,
+                SamplingKind::ForegroundCompaction | SamplingKind::BackgroundCompaction
+            )
+            .then(Arc::default),
         }
+    }
+
+    /// The provider can produce output that a response interceptor or
+    /// buffered delivery never releases to the caller on failure.
+    pub(crate) fn watch_output(&mut self) {
+        self.output_started.get_or_insert_default();
+    }
+
+    pub(crate) fn output_started(&self) -> bool {
+        self.output_started
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
     }
 
     pub(crate) fn open(

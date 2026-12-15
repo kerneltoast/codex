@@ -108,18 +108,6 @@ fn visit_sources<'a>(item: &'a ResponseItem, mut visit: impl FnMut(FileErrorSour
     }
 }
 
-/// Older opaque checkpoints carry no provenance and continue to compete for attribution.
-pub(crate) fn checkpoint_input_has_no_file_error_sources(items: &[ResponseItemEnvelope]) -> bool {
-    items.iter().all(|envelope| {
-        let mut clear = true;
-        visit_sources(&envelope.item, |source| {
-            clear &= matches!(source, FileErrorSource::Opaque)
-                && clear_checkpoint(&envelope.item, envelope.metadata.as_ref()).is_some();
-        });
-        clear
-    })
-}
-
 /// Only the host marker on this ciphertext proves that the checkpoint had no competing files.
 pub(crate) fn clear_checkpoint<'a>(
     item: &'a ResponseItem,

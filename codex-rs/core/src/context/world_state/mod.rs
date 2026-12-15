@@ -498,13 +498,22 @@ pub(crate) struct WorldState {
 }
 
 /// Compact comparison state for each model-visible world-state section.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, serde::Deserialize)]
 #[serde(transparent)]
 pub(crate) struct WorldStateSnapshot {
     sections: BTreeMap<String, Value>,
     // Rendering may need a refresh while persistence still needs the exact prior state.
     #[serde(skip)]
     invalidated_sections: BTreeSet<String>,
+    // Publication provenance is process-local and does not change comparison or persisted state
+    #[serde(skip)]
+    rendered_sections: BTreeSet<String>,
+}
+
+impl PartialEq for WorldStateSnapshot {
+    fn eq(&self, other: &Self) -> bool {
+        self.sections == other.sections && self.invalidated_sections == other.invalidated_sections
+    }
 }
 
 impl From<&Map<String, Value>> for WorldStateSnapshot {
@@ -515,11 +524,54 @@ impl From<&Map<String, Value>> for WorldStateSnapshot {
                 .map(|(key, value)| (key.clone(), value.clone()))
                 .collect(),
             invalidated_sections: BTreeSet::new(),
+            rendered_sections: BTreeSet::new(),
         }
     }
 }
 
 impl WorldStateSnapshot {
+    /// Includes equal-valued fragments that were rendered again, removals, and invalidations
+    pub(crate) fn take_changed_sections(&mut self, previous: Option<&Self>) -> BTreeSet<String> {
+        let empty = Self::default();
+        let previous = previous.unwrap_or(&empty);
+        let mut changed = std::mem::take(&mut self.rendered_sections);
+        let keys = self
+            .sections
+            .keys()
+            .chain(previous.sections.keys())
+            .chain(self.invalidated_sections.iter())
+            .chain(previous.invalidated_sections.iter());
+        for key in keys {
+            if self.sections.get(key) != previous.sections.get(key)
+                || self.invalidated_sections.contains(key)
+                    != previous.invalidated_sections.contains(key)
+            {
+                changed.insert(key.clone());
+            }
+        }
+        // The public plugin bool and its compatibility checkpoint form one logical section
+        if changed.contains(PluginsInstructionsState::ID)
+            || changed.contains(plugins_instructions::RETIRED_CHECKPOINT_ID)
+        {
+            changed.insert(PluginsInstructionsState::ID.to_owned());
+            changed.insert(plugins_instructions::RETIRED_CHECKPOINT_ID.to_owned());
+        }
+        changed
+    }
+
+    pub(crate) fn copy_section_from(&mut self, current: &Self, id: &str) {
+        if let Some(value) = current.sections.get(id) {
+            self.sections.insert(id.to_owned(), value.clone());
+        } else {
+            self.sections.remove(id);
+        }
+        if current.invalidated_sections.contains(id) {
+            self.invalidated_sections.insert(id.to_owned());
+        } else {
+            self.invalidated_sections.remove(id);
+        }
+    }
+
     pub(crate) fn remove_section(&mut self, id: &str) {
         self.sections.remove(id);
         self.invalidated_sections.remove(id);
@@ -669,6 +721,12 @@ impl WorldState {
             .filter_map(|(id, section)| section.is_window_prefix().then_some(*id))
     }
 
+    pub(crate) fn full_context_section_ids(&self) -> impl Iterator<Item = &'static str> + '_ {
+        self.sections
+            .iter()
+            .filter_map(|(id, section)| section.include_in_full_context().then_some(*id))
+    }
+
     pub(crate) fn full_context_excluded_section_ids(
         &self,
     ) -> impl Iterator<Item = &'static str> + '_ {
@@ -754,6 +812,7 @@ impl WorldState {
             snapshot.remove_section(id);
         }
         snapshot.sections.extend(current.sections);
+        snapshot.rendered_sections.extend(current.rendered_sections);
         (snapshot, updates)
     }
 
@@ -846,6 +905,9 @@ impl WorldState {
                 } else {
                     (section_snapshot, section_updates)
                 };
+            if !section_updates.is_empty() {
+                snapshot.rendered_sections.insert(id.to_owned());
+            }
             // A skipped snapshot retains stored state even if history required a fresh render.
             let section_snapshot = section_snapshot
                 .or_else(|| stored.and_then(|snapshot| snapshot.section(id)).cloned());

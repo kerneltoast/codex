@@ -103,7 +103,9 @@ async fn prepared_prefix_rejection_respects_caller_intent(
     let auth = sess.services.model_client.auth_owner();
     let prefix = CompactionPrefix {
         generation: history.history_version(),
+        reply_order: history.latest_reply_order(),
         len: history.annotated_items().len(),
+        world_state_revision: history.world_state_revision(),
         auth_owner: match change {
             HistoryChange::Replacement | HistoryChange::ChangedPrefix => auth,
             HistoryChange::Account => Some(
@@ -142,12 +144,14 @@ async fn prepared_prefix_rejection_respects_caller_intent(
         );
     }
     let candidate = BackgroundCompactionCandidate {
-        prefix: prefix.clone(),
         model_info: Arc::clone(&step.settings.model_info),
         cutoff_world_state: Arc::new(cutoff_world_state),
         attempt: RemoteCompactV2Attempt {
+            selection: Default::default(),
+            fit: Default::default(),
+            prefix: prefix.clone(),
+            structured_summary: true,
             rejected_audio_file_ids: Default::default(),
-            input_goal_ids: Default::default(),
             trace_input_history: None,
             prompt_input: vec![original.clone()],
             prompt_input_metadata: vec![None],

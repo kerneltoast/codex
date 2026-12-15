@@ -597,6 +597,10 @@ impl ContextManager {
             .filter(|id| tail_ids.contains(id.as_str()))
             .map(ToString::to_string)
             .collect::<std::collections::HashSet<_>>();
+        // Apply the receipts in one pass per surviving history instead of
+        // scanning the whole prefix after every terminal event. A replacement
+        // or rollback can change the sequence space.
+        let mut delivered = codex_history::UserMediaReceipts::new();
         for item in rollout_suffix {
             match item {
                 RolloutItem::RealtimeItem(item) => {
@@ -632,18 +636,34 @@ impl ContextManager {
                         // prompt shape.
                         // TODO(ccunningham): if we drop support for None replacement_history compaction items,
                         // we can get rid of this second loop entirely and just build `history` directly in the first loop.
+                        history.replay_sampled_media(&mut delivered);
                         let rebuilt =
                             compact::build_compacted_history(&history, &compacted.message);
                         let retained_context = history.retained_context().clone();
                         history.replace_annotated(rebuilt);
-                        history.restore_retained_context(Some(&retained_context));
+                        history.restore_retained_context(
+                            Some(&retained_context),
+                            /*original_history*/ None,
+                        );
                     }
                 }
                 RolloutItem::EventMsg {
                     event: EventMsg::ThreadRolledBack(rollback),
                     ..
                 } => {
+                    history.replay_sampled_media(&mut delivered);
                     history.drop_last_n_user_turns(rollback.num_turns);
+                }
+                RolloutItem::EventMsg {
+                    event: EventMsg::TurnComplete(_) | EventMsg::TurnAborted(_),
+                    metadata: Some(metadata),
+                } => {
+                    for (&seq, &seen) in metadata
+                        .sampled_user_media
+                        .range(..=history.input_sequence())
+                    {
+                        delivered.entry(seq).or_default().merge(seen);
+                    }
                 }
                 RolloutItem::EventMsg { .. }
                 | RolloutItem::TurnContext(_)
@@ -655,6 +675,7 @@ impl ContextManager {
             }
         }
 
+        history.replay_sampled_media(&mut delivered);
         let reference_context_item = match reference_context_item {
             TurnReferenceContextItem::NeverSet | TurnReferenceContextItem::Cleared => None,
             TurnReferenceContextItem::Latest(turn_reference_context_item) => {

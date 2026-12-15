@@ -3,7 +3,7 @@
 //! Snapshots include reviewer policy and retained facts atomically;
 //! checkpoint replay and source-call rollback share their live lifecycle.
 //! Root checkpoints keep compatibility transcripts while retained instructions are incomplete;
-//! thread-owned reviewers still use only the parent model window.
+//! Text compaction reviews use the original transcript, never the generated summary as authority.
 //! Old text checkpoints can seed that backup from their surviving plaintext instructions.
 //! Token estimates charge item content rather than transport metadata.
 //! Live usage boundaries advance only when a response supplies usable usage.
@@ -17,6 +17,8 @@ pub(crate) mod rejected_audio;
 mod usage;
 #[path = "history_user_authorization.rs"]
 mod user_authorization;
+
+use usage::MeasuredContextUsage;
 
 use crate::context::BaseInstructionsFragment;
 use crate::context::CompactionSummary;
@@ -85,6 +87,7 @@ use codex_utils_output_truncation::truncate_function_output_payload;
 use codex_utils_output_truncation::with_serialization_allowance;
 use codex_utils_string::serialized_json_bytes;
 use image::ImageReader;
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::io::Cursor;
 use std::num::NonZeroUsize;
@@ -122,6 +125,28 @@ impl LiveGuardianEvidenceChanges {
             evidence.changes.notify();
         }
     }
+}
+
+/// Only the newest compaction determines whether the parent has a reusable checkpoint
+fn has_latest_text_compaction(items: &[ResponseItemEnvelope]) -> bool {
+    items
+        .iter()
+        .rev()
+        .find_map(|envelope| {
+            if CompactionSummary::is_item(&envelope.item) {
+                Some(true)
+            } else if codex_history::CompactionCheckpoint::from_item(
+                &envelope.item,
+                /*model_hash*/ None,
+            )
+            .is_some()
+            {
+                Some(false)
+            } else {
+                None
+            }
+        })
+        .unwrap_or(false)
 }
 
 /// Transcript of thread history
@@ -165,6 +190,8 @@ pub(crate) struct ContextManager {
     token_info: Option<TokenUsageInfo>,
     /// Only a locally computed prefix has a known cost for each quotation
     estimated_prefix: bool,
+    /// Live sampling receipt only: restored/recomputed counts do not establish request identity
+    measured_context_usage: Option<MeasuredContextUsage>,
     /// History items at this index and later are estimated on top of the saved token count.
     /// Failed responses preserve this index. It is not saved in rollouts.
     last_server_reported_usage_item_count: usize,
@@ -184,6 +211,10 @@ pub(crate) struct ContextManager {
     /// World-state comparison checkpoint. After compaction this may contain only
     /// extension metadata, with model-visible context still awaiting reinjection.
     world_state_baseline: Option<WorldStateSnapshot>,
+    /// Process-local publication provenance, captured with an in-flight compaction prefix
+    world_state_revision: u64,
+    /// Keep removal tombstones so a section changing away and back is still a later update
+    world_state_section_revisions: BTreeMap<String, u64>,
 }
 
 impl std::fmt::Debug for ContextManager {
@@ -502,10 +533,13 @@ impl ContextManager {
             guardian_review_context_revision: next_guardian_review_context_revision(),
             token_info: None,
             estimated_prefix: false,
+            measured_context_usage: None,
             last_server_reported_usage_item_count: 0,
             last_model_output_item_count: None,
             reference_context_item: None,
             world_state_baseline: None,
+            world_state_revision: 0,
+            world_state_section_revisions: BTreeMap::new(),
         }
     }
 
@@ -686,15 +720,18 @@ impl ContextManager {
                         }
                     })
             });
-        self.guardian_review_mode = if self.guardian_review_mode == GuardianContextMode::Independent
-        {
-            GuardianContextMode::Independent
-        } else if requires_parent_context {
-            GuardianContextMode::ThreadOwned
-        } else {
-            GuardianContextMode::for_checkpoint(&self.items, reviewer_compaction_hash)
-        };
-        self.restore_retained_context(retained_context);
+        let text_checkpoint = has_latest_text_compaction(&self.items);
+        self.guardian_review_mode =
+            if self.guardian_review_mode == GuardianContextMode::Independent || text_checkpoint {
+                GuardianContextMode::Independent
+            } else if requires_parent_context {
+                GuardianContextMode::ThreadOwned
+            } else {
+                GuardianContextMode::for_checkpoint(&self.items, reviewer_compaction_hash)
+            };
+        // A text checkpoint can leave only a projection of the inherited
+        // prefix in the model window. Prefer the original review transcript.
+        self.restore_retained_context(retained_context, checkpoint.filter(|_| text_checkpoint));
         // Older retained checkpoints cleared oversized instructions. Recover their
         // bounded root excerpts before discarding the legacy source transcript.
         let items = &self.items;
@@ -781,6 +818,7 @@ impl ContextManager {
         covered_item_count: usize,
     ) {
         self.estimated_prefix = false;
+        self.measured_context_usage = None;
         self.last_server_reported_usage_item_count = covered_item_count;
         self.token_info = info;
     }
@@ -839,8 +877,37 @@ impl ContextManager {
         )
     }
 
-    pub(crate) fn set_world_state_baseline(&mut self, snapshot: WorldStateSnapshot) {
+    pub(crate) fn set_world_state_baseline(&mut self, mut snapshot: WorldStateSnapshot) {
+        let changed = snapshot.take_changed_sections(self.world_state_baseline.as_ref());
+        if !changed.is_empty() {
+            self.world_state_revision = self.world_state_revision.strict_add(1);
+            for id in changed {
+                self.world_state_section_revisions
+                    .insert(id, self.world_state_revision);
+            }
+        }
         self.world_state_baseline = Some(snapshot);
+    }
+
+    pub(crate) fn world_state_revision(&self) -> u64 {
+        self.world_state_revision
+    }
+
+    /// Re-rendered cutoff state stays authoritative except where a later publication superseded it
+    pub(crate) fn rebase_compaction_world_state(
+        &self,
+        snapshot: &mut WorldStateSnapshot,
+        captured_revision: u64,
+    ) {
+        let Some(current) = self.world_state_baseline.as_ref() else {
+            return;
+        };
+        snapshot.retain_input_context(current);
+        for (id, revision) in &self.world_state_section_revisions {
+            if *revision > captured_revision {
+                snapshot.copy_section_from(current, id);
+            }
+        }
     }
 
     pub(crate) fn world_state_baseline(&self) -> Option<&WorldStateSnapshot> {
@@ -859,6 +926,7 @@ impl ContextManager {
         // again or advance the separate sampling acknowledgement.
         self.last_server_reported_usage_item_count = self.items.len();
         self.estimated_prefix = false;
+        self.measured_context_usage = None;
         match &mut self.token_info {
             Some(info) => info.fill_to_context_window(context_window),
             None => {
@@ -994,7 +1062,7 @@ impl ContextManager {
             item: item.clone(),
             metadata: metadata.cloned(),
         };
-        self.sampling.record(&mut processed);
+        self.sampling.replay(&mut processed);
         if let ResponseItem::FunctionCallOutput { output, .. }
         | ResponseItem::CustomToolCallOutput { output, .. } = &mut processed.item
             && !metadata.is_some_and(|metadata| metadata.tool_audio_budget_applied)
@@ -1051,10 +1119,14 @@ impl ContextManager {
     /// is stripped from messages and tool outputs according to `input_modalities`.
     /// Unavailable file images and tool audio are replaced with text placeholders.
     pub(crate) async fn for_prompt(
-        self,
+        mut self,
         input_modalities: &[InputModality],
         image_store: &dyn AttachmentStore,
     ) -> Vec<ResponseItem> {
+        // Prompt inspection must omit the same superseded quotations
+        if self.suppress_user_quotes() {
+            self.omit_user_quotes();
+        }
         self.for_prompt_annotated(input_modalities, image_store)
             .await
             .into_iter()
@@ -1086,6 +1158,7 @@ impl ContextManager {
         if self.rejected_audio_file_ids.is_empty() {
             return;
         }
+        self.measured_context_usage = None;
         rejected_audio::project_file_audio(
             Arc::make_mut(&mut self.items),
             &self.rejected_audio_file_ids,
@@ -1162,6 +1235,60 @@ impl ContextManager {
         self.sampling.last_sequence
     }
 
+    /// Apply all live receipts, but publish only stable source identities
+    pub(crate) fn mark_sampled_media(
+        &mut self,
+        receipts: &codex_history::UserMediaReceipts,
+    ) -> codex_history::UserMediaReceipts {
+        let mut stable = codex_history::UserMediaReceipts::new();
+        if !receipts.is_empty() {
+            for (sequence, meta, seen) in super::sampling::matching_media(
+                Arc::make_mut(&mut self.items).as_mut_slice(),
+                receipts,
+            ) {
+                meta.sampled_user_media.merge(seen);
+                if !meta.provisional_media_sequence {
+                    stable.insert(sequence, meta.sampled_user_media);
+                }
+            }
+        }
+        stable
+    }
+
+    pub(crate) fn replay_sampled_media(&mut self, receipts: &mut codex_history::UserMediaReceipts) {
+        if receipts.is_empty() {
+            return;
+        }
+        for (_, meta, seen) in
+            super::sampling::matching_media(Arc::make_mut(&mut self.items).as_mut_slice(), receipts)
+        {
+            if !meta.provisional_media_sequence {
+                meta.sampled_user_media.merge(seen);
+            }
+        }
+        receipts.clear();
+    }
+
+    // A summary can start before an attachment reaches the model. Update the
+    // private copy before deciding what still needs space in the next window.
+    // Only a successful installation checkpoints these receipts.
+    pub(crate) fn refresh_sampled_media(&self, items: &mut [ResponseItemEnvelope]) {
+        let delivered: codex_history::UserMediaReceipts = self
+            .items
+            .iter()
+            .filter_map(|entry| {
+                let meta = entry.metadata.as_ref()?;
+                let sequence = meta.history_sequence?;
+                (!meta.sampled_user_media.is_empty()).then_some((sequence, meta.sampled_user_media))
+            })
+            .collect();
+        if !delivered.is_empty() {
+            for (_, meta, seen) in super::sampling::matching_media(items, &delivered) {
+                meta.sampled_user_media.merge(seen);
+            }
+        }
+    }
+
     pub(crate) fn checkpoint_sampling(&mut self, items: &mut [ResponseItemEnvelope]) {
         self.sampling.checkpoint(items);
     }
@@ -1214,6 +1341,37 @@ impl ContextManager {
         }
     }
 
+    pub(crate) fn suppress_user_quotes(&self) -> bool {
+        self.quotes_since.is_none()
+            || self
+                .items
+                .iter()
+                .find(|entry| crate::compact::user_history::is_quote(entry))
+                .is_some_and(|oldest| {
+                    let order = oldest
+                        .metadata
+                        .as_ref()
+                        .and_then(|meta| meta.user_input_order);
+                    order.is_none_or(|order| {
+                        crate::compact::user_history::latest_gap(self)
+                            .is_some_and(|cutoff| order <= cutoff)
+                    })
+                })
+    }
+
+    /// Remove optional quotations from a private compaction snapshot, not the
+    /// installed prefix that the session will validate after generation.
+    pub(crate) fn omit_user_quotes(&mut self) -> bool {
+        let is_quote = crate::compact::user_history::is_quote;
+        if !self.items.iter().any(is_quote) {
+            return false;
+        }
+        Arc::make_mut(&mut self.items).retain(|entry| !is_quote(entry));
+        self.reset_last_usage_boundary();
+        true
+    }
+
+    #[cfg(test)]
     pub(crate) fn remove_first_item(&mut self) {
         if !self.items.is_empty() {
             // Remove the oldest item (front of the list). Items are ordered from
@@ -1264,11 +1422,23 @@ impl ContextManager {
         items: Vec<ResponseItemEnvelope>,
         reviewer_compaction_hash: Option<&str>,
     ) -> bool {
-        let promoted = self.guardian_review_mode == GuardianContextMode::Legacy
+        // A plaintext summary is assistant-generated context. Unlike an opaque
+        // checkpoint it cannot replace the original instructions seen by a reviewer.
+        // Capture the originals before replacing the working model window, including
+        // when the recent retained-instructions family has evicted an earlier grant.
+        let independent = self.guardian_review_mode != GuardianContextMode::Independent
+            && has_latest_text_compaction(&items);
+        let promoted = !independent
+            && self.guardian_review_mode == GuardianContextMode::Legacy
             && GuardianContextMode::for_checkpoint(&items, reviewer_compaction_hash)
                 == GuardianContextMode::ThreadOwned;
-        if promoted {
-            self.guardian_review_mode = GuardianContextMode::ThreadOwned;
+        let policy_changed = independent || promoted;
+        if policy_changed {
+            self.guardian_review_mode = if independent {
+                GuardianContextMode::Independent
+            } else {
+                GuardianContextMode::ThreadOwned
+            };
             self.user_message_revision = self.user_message_revision.saturating_add(/*rhs*/ 1);
         }
         if self.guardian_review_mode == GuardianContextMode::ThreadOwned
@@ -1278,19 +1448,18 @@ impl ContextManager {
         {
             self.review_history = None;
         }
-        if self.guardian_review_mode == GuardianContextMode::Legacy && self.review_history.is_none()
+        if self.guardian_review_mode != GuardianContextMode::ThreadOwned
+            && self.review_history.is_none()
         {
             let mut retained = TranscriptHistory::new(
                 self.history_version.saturating_add(1),
                 self.review_budgeting,
             );
-            for item in self
-                .annotated_items()
-                .iter()
-                .filter(|entry| !is_guardian_context_message(&entry.item))
-            {
-                retained.record(item);
-            }
+            retained.reset(
+                self.annotated_items()
+                    .iter()
+                    .filter(|entry| !is_guardian_context_message(&entry.item)),
+            );
             self.review_history = Some(retained);
         }
         self.items = Arc::new(items);
@@ -1306,12 +1475,12 @@ impl ContextManager {
         }
         self.history_version = self.history_version.saturating_add(1);
         self.quotes_since = Some(self.history_version);
-        if promoted {
+        if policy_changed {
             self.reset_version = self.history_version;
         }
         self.world_state_baseline = None;
         self.guardian_evidence_changes.notify();
-        promoted
+        policy_changed
     }
 
     /// Drop the last `num_turns` instruction turns from this history.
@@ -1470,6 +1639,7 @@ impl ContextManager {
     /// Align the context count after history changes or buffered model output is committed.
     pub(crate) fn reset_last_usage_boundary(&mut self) {
         self.estimated_prefix = false;
+        self.measured_context_usage = None;
         self.last_model_output_item_count = self
             .items
             .iter()
@@ -1546,6 +1716,7 @@ impl ContextManager {
     /// 2. every output has a corresponding call entry or names an external tool event
     /// 3. unsupported image and audio content is stripped from messages and tool outputs
     pub(crate) fn normalize_history(&mut self, input_modalities: &[InputModality]) {
+        self.measured_context_usage = None;
         let items = Arc::make_mut(&mut self.items);
 
         // all function/tool calls must have a corresponding output

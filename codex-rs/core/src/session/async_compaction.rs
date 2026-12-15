@@ -52,6 +52,16 @@ pub(super) fn enabled(sess: &Session, turn_context: &TurnContext) -> bool {
         )
 }
 
+/// Optional checkpoint material alone shouldn't launch a speculative compaction
+pub(crate) fn threshold(sess: &Session, step: &StepContext) -> Option<i64> {
+    if !enabled(sess, &step.turn) {
+        return None;
+    }
+    let window = step.settings.model_info.resolved_context_window()?;
+    let percent = step.turn.config.async_compaction_threshold_percent;
+    i64::try_from((i128::from(window) * i128::from(percent) + 99) / 100).ok()
+}
+
 pub(super) async fn maybe_start(
     sess: &Arc<Session>,
     step_context: &Arc<StepContext>,
@@ -66,24 +76,18 @@ pub(super) async fn maybe_start(
     if matches!(phase, CompactionPhase::PreTurn) && turn_state.is_none() {
         return;
     }
-    if !enabled(sess, turn_context)
-        || sess.work_budget().is_exhausted()
+    if sess.work_budget().is_exhausted()
         || token_status.token_limit_reached
         || (matches!(phase, CompactionPhase::PostTurn)
             && token_status.turn_end_compaction_threshold_reached)
-        || step_context
-            .settings
-            .model_info
-            .resolved_context_window()
-            .is_none_or(|limit| {
-                i128::from(token_status.active_context_tokens) * 100
-                    < i128::from(limit)
-                        * i128::from(turn_context.config.async_compaction_threshold_percent)
-            })
+        || threshold(sess, step_context)
+            .is_none_or(|limit| token_status.required_context_tokens < limit)
     {
         return;
     }
 
+    sess.record_compaction_reasoning_effort_override(&step_context.turn, &step_context.settings)
+        .await;
     let base_instructions = sess.get_prompt_base_instructions().await;
     let (prepared_input, tasks, shutdown_cancellation, launch, send) = {
         let mut state = sess.state.lock().await;
@@ -105,14 +109,18 @@ pub(super) async fn maybe_start(
         }
 
         // Capture the arguments now; the async preparation body runs after the lock is released.
+        let request_effort =
+            sess.compaction_reasoning_effort(&step_context.settings, &state.reasoning_effort_pin);
         let prepared_input = capture_background_input(
             sess,
             step_context,
             state.history.clone(),
+            request_effort,
             base_instructions,
             turn_state,
             auth_owner,
             sess.current_window_from_state(&state),
+            world_state,
         );
         let tasks = state.async_compaction.tasks.clone();
         let shutdown_cancellation = state.async_compaction.shutdown_cancellation.clone();
@@ -172,7 +180,7 @@ pub(super) async fn take_ready(
         // try_recv consumes a closed receiver; awaiting it later would panic.
         Err(oneshot::error::TryRecvError::Closed) => return None,
     };
-    (candidate.prefix.generation == state.history.history_version()).then_some(candidate)
+    (candidate.prefix().generation == state.history.history_version()).then_some(candidate)
 }
 
 pub(crate) async fn wait_for_pending(

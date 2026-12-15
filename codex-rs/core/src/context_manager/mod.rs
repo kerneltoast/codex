@@ -14,4 +14,7 @@ pub(crate) use history::is_instruction_turn_boundary;
 pub(crate) use history::is_user_turn_boundary;
 pub(crate) use history::rejected_audio;
 pub(crate) use media_availability::replace_unresolvable_media_files;
+pub(crate) use normalize::project_media;
+pub(crate) use sampling::has_unsampled_media;
+pub(crate) use sampling::projected_user_media;
 pub(crate) use sampling::sampled_through;

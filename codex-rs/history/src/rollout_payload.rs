@@ -94,6 +94,10 @@ pub(super) enum RolloutItemWire<'a> {
         usage_through_sequence: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         usage_replay: Option<Cow<'a, super::UsageReplayTarget>>,
+        // Internally tagged enums buffer maps. The buffered decoder can't read
+        // a JSON string key back into a numeric history sequence.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        sampled_user_media: Vec<(u64, super::SampledUserMedia)>,
     },
     RealtimeItem {
         payload: Cow<'a, RealtimeItem>,
@@ -409,6 +413,12 @@ impl<'a> From<&'a RolloutItem> for RolloutItemWire<'a> {
                     .as_ref()
                     .and_then(|m| m.usage_replay.as_deref())
                     .map(Cow::Borrowed),
+                sampled_user_media: metadata
+                    .as_ref()
+                    .into_iter()
+                    .flat_map(|m| &m.sampled_user_media)
+                    .map(|(&sequence, &media)| (sequence, media))
+                    .collect(),
                 payload: RolloutEventPayload {
                     event: Cow::Borrowed(event),
                     rejected_audio_file_ids: Cow::Borrowed(
@@ -523,14 +533,17 @@ impl From<RolloutItemWire<'_>> for RolloutItem {
                 payload,
                 usage_through_sequence,
                 usage_replay,
+                sampled_user_media,
             } => Self::EventMsg {
                 event: payload.event.into_owned(),
                 metadata: (usage_through_sequence.is_some()
                     || usage_replay.is_some()
+                    || !sampled_user_media.is_empty()
                     || !payload.rejected_audio_file_ids.is_empty())
                 .then(|| RolloutEventMetadata {
                     usage_through_sequence,
                     usage_replay: usage_replay.map(|target| Box::new(target.into_owned())),
+                    sampled_user_media: sampled_user_media.into_iter().collect(),
                     rejected_audio_file_ids: payload.rejected_audio_file_ids.into_owned(),
                 }),
             },
@@ -544,6 +557,46 @@ pub(super) struct InterAgentCommunicationMetadataPayload {
     trigger_turn: bool,
 }
 
+// An older reader can't recognize a later withdrawal or even tell that
+// these messages are optional. Keep them out of its replacement history.
+#[derive(Serialize, Deserialize, JsonSchema)]
+struct UserQuotationWire<'a> {
+    position: usize,
+    item: ItemPayload<'a, ResponseItem>,
+    metadata: Cow<'a, CodexHarnessMetadata>,
+}
+
+impl UserQuotationWire<'_> {
+    fn is_valid(&self) -> bool {
+        // A checkpoint mustn't turn historical wording into an ordinary
+        // request if the internal context wrapper or its attribution is lost.
+        let ResponseItem::Message {
+            role,
+            content,
+            internal_chat_message_metadata_passthrough: Some(annotation),
+            ..
+        } = self.item.item.as_ref()
+        else {
+            return false;
+        };
+        let [ContentItem::InputText { text }] = content.as_slice() else {
+            return false;
+        };
+        role == "user"
+            && self.metadata.user_history == Some(crate::UserHistoryMarker::Quotation)
+            && self.metadata.compaction_output
+            && self.metadata.retain_in_children == Some(false)
+            && self.metadata.user_input_order.is_some()
+            && !self.metadata.inherited_user_message
+            && !self.metadata.client_authored
+            && self.metadata.retain_across_windows.is_none()
+            && matches!(annotation.content_item_kinds.as_deref(),
+                Some([kind]) if kind.0 == "user_history.internal_context")
+            && text.starts_with("<codex_internal_context source=\"user_history\">\n")
+            && text.ends_with("\n</codex_internal_context>")
+    }
+}
+
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub(super) struct CompactedItemWire<'a> {
     message: Cow<'a, str>,
@@ -551,6 +604,8 @@ pub(super) struct CompactedItemWire<'a> {
     replacement_history: Option<Vec<ItemPayload<'a, ResponseItem>>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     replacement_history_metadata: Option<Vec<Cow<'a, CodexHarnessMetadata>>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    user_quotations: Vec<UserQuotationWire<'a>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     guardian_history: Option<Cow<'a, crate::GuardianHistoryCheckpoint>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -576,29 +631,41 @@ pub(super) struct CompactedItemWire<'a> {
 
 impl<'a> From<&'a CompactedItem> for CompactedItemWire<'a> {
     fn from(item: &'a CompactedItem) -> Self {
-        let replacement_history_metadata = item
-            .replacement_history
-            .as_ref()
-            .filter(|items| items.iter().any(|envelope| envelope.metadata.is_some()))
-            .map(|items| {
-                items
-                    .iter()
-                    .map(|envelope| match envelope.metadata.as_ref() {
-                        Some(metadata) => Cow::Borrowed(metadata),
+        let mut user_quotations = Vec::new();
+        let mut replacement_history_metadata = None;
+        let replacement_history = item.replacement_history.as_ref().map(|items| {
+            let mut history = Vec::with_capacity(items.len());
+            let mut metadata = items
+                .iter()
+                .any(|entry| entry.metadata.is_some())
+                .then(|| Vec::with_capacity(items.len()));
+            for (position, entry) in items.iter().enumerate() {
+                if let Some(meta) = &entry.metadata
+                    && meta.user_history == Some(crate::UserHistoryMarker::Quotation)
+                {
+                    user_quotations.push(UserQuotationWire {
+                        position,
+                        item: (&entry.item).into(),
+                        metadata: Cow::Borrowed(meta),
+                    });
+                    continue;
+                }
+                history.push((&entry.item).into());
+                if let Some(metadata) = &mut metadata {
+                    metadata.push(match &entry.metadata {
+                        Some(meta) => Cow::Borrowed(meta),
                         None => Cow::Owned(CodexHarnessMetadata::default()),
-                    })
-                    .collect()
-            });
-
+                    });
+                }
+            }
+            replacement_history_metadata = metadata;
+            history
+        });
         Self {
             message: Cow::Borrowed(&item.message),
-            replacement_history: item.replacement_history.as_ref().map(|items| {
-                items
-                    .iter()
-                    .map(|envelope| (&envelope.item).into())
-                    .collect()
-            }),
+            replacement_history,
             replacement_history_metadata,
+            user_quotations,
             guardian_history: item.guardian_history.as_ref().map(Cow::Borrowed),
             retained_context: item.retained_context.as_ref().map(Cow::Borrowed),
             mcp_resource_origins: item.mcp_resource_origins.as_ref().map(Cow::Borrowed),
@@ -620,13 +687,19 @@ impl TryFrom<CompactedItemWire<'_>> for CompactedItem {
     type Error = String;
 
     fn try_from(item: CompactedItemWire<'_>) -> Result<Self, Self::Error> {
-        let replacement_history = match (
+        let mut replacement_history: Option<Vec<ResponseItemEnvelope>> = match (
             item.replacement_history,
             item.replacement_history_metadata,
         ) {
             (Some(items), Some(metadata)) => {
                 let history_len = items.len();
                 let metadata_len = metadata.len();
+                if metadata
+                    .iter()
+                    .any(|meta| meta.user_history == Some(crate::UserHistoryMarker::Quotation))
+                {
+                    return Err("quotation in ordinary replacement history".to_string());
+                }
                 if history_len != metadata_len {
                     return Err(format!(
                         "replacement_history_metadata has {metadata_len} entries for {history_len} history items"
@@ -654,6 +727,29 @@ impl TryFrom<CompactedItemWire<'_>> for CompactedItem {
             }
             (None, None) => None,
         };
+
+        if !item.user_quotations.is_empty() {
+            let Some(history) = &mut replacement_history else {
+                return Err("user_quotations requires replacement_history".to_string());
+            };
+            let mut restored = Vec::with_capacity(history.len() + item.user_quotations.len());
+            let mut entries = history.drain(..);
+            for quote in item.user_quotations {
+                if quote.position < restored.len()
+                    || quote.position - restored.len() > entries.len()
+                    || !quote.is_valid()
+                {
+                    return Err("invalid checkpoint quotation".to_string());
+                }
+                restored.extend(entries.by_ref().take(quote.position - restored.len()));
+                restored.push(ResponseItemEnvelope {
+                    item: quote.item.into(),
+                    metadata: Some(quote.metadata.into_owned()),
+                });
+            }
+            restored.extend(entries);
+            *history = restored;
+        }
 
         let mut window_number = item.window_number;
         let window_id = match item.window_id {

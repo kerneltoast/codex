@@ -244,23 +244,18 @@ async fn audio_retries_stop_after_visible_output_or_three_evictions(partial: boo
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn fresh_audio_stays_together_until_a_later_text_turn() -> Result<()> {
+async fn fresh_audio_stays_together_on_a_later_text_turn() -> Result<()> {
     skip_if_no_network!(Ok(()));
     let server = start_mock_server().await;
-    let mock = mount_response_sequence(
-        &server,
-        vec![rejection(COMBINED), rejection(COMBINED), accepted("fits")],
-    )
-    .await;
+    let mock = mount_response_sequence(&server, vec![rejection(COMBINED), accepted("fits")]).await;
     let test = audio_thread().build_with_auto_env(&server).await?;
     assert!(submit(&test, &["a", "b"]).await?.is_some());
     assert_eq!(mock.requests().len(), 1);
     test.submit_text_turn("Try again.").await?;
     let requests = mock.requests();
-    assert_eq!(requests.len(), 3);
+    assert_eq!(requests.len(), 2);
     assert_eq!(requests[0].message_input_audio_file_ids("user"), ["a", "b"]);
     assert_eq!(requests[1].message_input_audio_file_ids("user"), ["a", "b"]);
-    assert_eq!(requests[2].message_input_audio_file_ids("user"), ["b"]);
     Ok(())
 }
 

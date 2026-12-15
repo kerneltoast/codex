@@ -20,6 +20,23 @@ use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PromptToolChoice {
+    #[default]
+    Auto,
+    None,
+}
+
+impl PromptToolChoice {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::None => "none",
+        }
+    }
+}
+
 /// Core inputs to provider request formatting for a single model turn.
 /// The rollout trace serializes this shape before transport-specific rewrites.
 #[derive(Debug, Clone, serde::Serialize)]
@@ -30,6 +47,9 @@ pub struct Prompt {
 
     /// Tool definitions to inject into this request, empty when supplied by history.
     pub(crate) tools: Arc<[ToolSpec]>,
+
+    /// Controls invocation without changing the tool definitions in the prompt
+    pub(crate) tool_choice: PromptToolChoice,
 
     /// Whether parallel tool calls are permitted for this prompt.
     pub(crate) parallel_tool_calls: bool,
@@ -52,6 +72,7 @@ impl Default for Prompt {
         Self {
             input: Vec::new(),
             tools: Arc::default(),
+            tool_choice: PromptToolChoice::Auto,
             parallel_tool_calls: false,
             base_instructions: BaseInstructions::default(),
             output_schema: None,
@@ -230,6 +251,7 @@ impl From<Result<ResponseEvent>> for SamplingEvent {
 
 /// A sampling consumer receives the hook outcome with the provider event it settles.
 pub(crate) struct SamplingStream {
+    pub(crate) meter: codex_api::ResponseMeter,
     pub(crate) upstream_request_id: Option<String>,
     pub(crate) routing_affinity: Option<codex_http_client::ChatGptRoutingAffinity>,
     pub(crate) rx_event: mpsc::Receiver<SamplingEvent>,
@@ -242,6 +264,14 @@ pub(crate) struct SamplingStream {
 }
 
 impl SamplingStream {
+    // An interceptor can synthesize the same event the decoder yields on
+    // success. Check the original stream, even for unmetered providers.
+    pub(crate) fn provider_completed(&self) -> bool {
+        self.meter
+            .receipt()
+            .is_some_and(|receipt| receipt.kind == codex_api::ReceiptKind::Completed)
+    }
+
     /// A cancelled turn discards any queued event, including an incomplete response's usage.
     pub(crate) fn accept_for_turn(
         event: Option<SamplingEvent>,

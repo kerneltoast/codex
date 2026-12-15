@@ -600,8 +600,16 @@ async fn mount_second_compact_sequence(server: &MockServer) -> ResponseMock {
         ev_assistant_message("m3", "AFTER_COMPACT_REPLY"),
         ev_completed("r3"),
     ]);
-    let sse4 = sse(vec![ev_completed("r4")]);
-    let sse5 = sse(vec![ev_completed("r5")]);
+    // The second checkpoint can treat a prompt as sampled once ordinary
+    // inference has produced an output item for it.
+    let sse4 = sse(vec![
+        ev_assistant_message("m-resume", "AFTER_RESUME_REPLY"),
+        ev_completed("r4"),
+    ]);
+    let sse5 = sse(vec![
+        ev_assistant_message("m-fork", "AFTER_FORK_REPLY"),
+        ev_completed("r5"),
+    ]);
     let sse6 = sse(vec![
         ev_assistant_message("m4", SUMMARY_TEXT),
         ev_completed("r6"),

@@ -51,6 +51,30 @@ full for the next compaction check. It doesn't add a window's worth of tokens
 to the cumulative usage. A rejected summary request doesn't tell Codex how
 much of the continuing model's window is in use.
 
+## Compaction summaries
+
+Compaction installs the first usable summary. Format and advisory length
+targets don't trigger a rewrite. Actual request failures can still be retried.
+Custom summary prompts replace the default instructions, not the checks on
+what can be installed. If the service rejects a local summary request for
+length before producing output, Codex can retry without optional quotations
+and indexes. It won't drop the oldest conversation entries to keep retrying.
+
+When Codex knows the continuing model's limit and can estimate the request
+overhead, it checks that the replacement leaves room in that window. The
+estimate includes instructions, tools, the output schema, and input that
+arrived while the summary was being written. It's not a guarantee that the
+provider will accept the next request.
+
+Codex can drop optional history, including previously sampled text kept by
+a custom summary, but won't shorten an unprocessed user message to fit a
+summary. Rejecting an empty or oversized checkpoint leaves the current
+window in place. It doesn't undo a checkpoint installed earlier.
+
+A checkpoint is not a verbatim archive. Codex can include a limited selection
+of earlier user messages alongside it. Don't rely on those quotations or the
+summary to preserve every detail of an earlier request.
+
 ## Pro reasoning
 
 Use `model_pro_reasoning = true` or `codex -c model_pro_reasoning=true` with

@@ -1,5 +1,4 @@
-use crate::context::UserGoalUpdate;
-use std::collections::HashSet;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -8,13 +7,17 @@ use crate::client::ModelClientSession;
 use crate::client::SamplingOptions;
 use crate::client_common::ResponseEvent;
 use crate::client_common::SamplingEvent;
-use crate::compact_pending_input::is_retained_pending_mail;
+use crate::compact::summary::ChildCompactionBudget;
+use crate::compact::summary::SummaryOutput;
+use crate::compact_pending_input::PendingInput;
 use crate::compact_remote_v2::retained_client_items;
+#[cfg(test)]
 use crate::context::BaseInstructionsFragment;
 use crate::context::CompactionSummary;
 use crate::context::ContextualUserFragment;
 use crate::context::world_state::ActiveInputContext;
 use crate::context::world_state::WorldState;
+#[cfg(test)]
 use crate::context::world_state::WorldStateSnapshot;
 use crate::context::world_state::split_prefix_updates;
 use crate::context_manager::ContextManager;
@@ -29,11 +32,12 @@ use crate::responses_retry::ResponsesStreamRequest;
 use crate::responses_retry::ResponsesStreamRetryState;
 use crate::responses_retry::handle_response_stream_error;
 use crate::responses_retry::terminal_error_event;
+use crate::session::CompactedHistoryInstallation;
+use crate::session::CompactionPrefix;
 use crate::session::FileAudioDurations;
-use crate::session::RequestEffortUsage;
+use crate::session::PrefixCompactionInstallation;
 use crate::session::session::Session;
 use crate::session::step_context::StepContext;
-use crate::session::turn::get_last_assistant_message_from_turn;
 use crate::session::turn_context::TurnContext;
 use crate::state::AutoCompactWindowIds;
 use codex_analytics::CodexCompactionEvent;
@@ -46,28 +50,26 @@ use codex_analytics::CompactionTrigger;
 use codex_analytics::now_unix_seconds;
 use codex_async_utils::OrCancelExt;
 use codex_context_fragments::AnnotatedContent;
-use codex_context_fragments::RenderedFragment;
 use codex_context_fragments::set_annotated_content;
 use codex_context_fragments::truncate_annotated_text;
 use codex_history::CodexHarnessMetadata;
 use codex_history::ResponseItemEnvelope;
-use codex_protocol::ResponseItemId;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::CodexErrorDetails;
 use codex_protocol::error::Result as CodexResult;
 use codex_protocol::items::ContextCompactionItem;
 use codex_protocol::items::TurnItem;
 use codex_protocol::models::AgentMessageInputContent;
-use codex_protocol::models::BaseInstructions;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ContentItemKind;
-use codex_protocol::models::ContentItemMetadata;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::EventMsg;
 use codex_rollout_trace::InferenceTraceContext;
 use codex_utils_output_truncation::approx_token_count;
-use tracing::error;
 
+mod foreground;
+#[path = "compact_summary.rs"]
+pub(crate) mod summary;
 pub(crate) mod user_history;
 
 pub use codex_prompts::SUMMARIZATION_PROMPT;
@@ -83,7 +85,6 @@ pub struct AutoCompactionDisabled;
 /// `Session::replace_compacted_history` assigns missing item IDs before constructing the persisted
 /// `CompactedItem`, ensuring the live and persisted histories remain identical.
 pub(crate) struct CompactedHistoryMetadata {
-    pub(crate) input_goal_ids: HashSet<ResponseItemId>,
     pub(crate) message: String,
     pub(crate) window_number: u64,
     pub(crate) window_ids: AutoCompactWindowIds,
@@ -93,6 +94,7 @@ pub(crate) struct CompactedHistoryMetadata {
 }
 
 /// Renders the window prefix and ordinary context with their comparison baseline.
+#[cfg(test)]
 pub(crate) async fn build_compaction_replacement_history(
     sess: &Session,
     step_context: &StepContext,
@@ -110,6 +112,7 @@ pub(crate) async fn build_compaction_replacement_history(
     )
 }
 
+#[cfg(test)]
 fn assemble_compaction_history(
     compacted_history: Vec<ResponseItemEnvelope>,
     prefix: Vec<ResponseItem>,
@@ -262,8 +265,12 @@ async fn run_compact_task_inner_impl(
     replacement_step_context: Arc<StepContext>,
     world_state: Arc<WorldState>,
     compaction_metadata: CompactionTurnMetadata,
-) -> CodexResult<String> {
+) -> CodexResult<()> {
     let turn_context = Arc::clone(&step_context.turn);
+    let budget = ChildCompactionBudget::for_step(&replacement_step_context);
+    if let Some(budget) = budget {
+        budget.check_window()?;
+    }
     let mut request = crate::hook_runtime::sampling::SamplingRequest::new(
         codex_hooks::SamplingKind::ForegroundCompaction,
     );
@@ -273,127 +280,50 @@ async fn run_compact_task_inner_impl(
         sess.emit_turn_item_started(&turn_context, &compaction_item)
             .await;
     }
-    let prompt = RenderedFragment::new(
-        "user",
-        AnnotatedContent::text(
-            turn_context
-                .config
-                .compact_prompt
-                .as_deref()
-                .unwrap_or(SUMMARIZATION_PROMPT),
-            ContentItemKind("compaction.prompt".to_string()),
-            ContentItemMetadata::harness(),
-        ),
-    );
-
-    let mut history = sess.clone_history().await;
-    let input_goal_ids = UserGoalUpdate::message_ids(history.raw_items());
-    history.record_items(
-        &[prompt.into()],
-        turn_context.model_info().truncation_policy.into(),
-    );
-    let mut fallback_instructions = sess.get_prompt_base_instructions().await;
-    if let Some(text) = history
-        .raw_items()
-        .find_map(BaseInstructionsFragment::text_from_item)
-    {
-        fallback_instructions.text = text.to_owned();
-    } else if history.has_tool_declarations() {
-        // An incremental window has no recorded base item when its instructions are empty.
-        fallback_instructions.text.clear();
-    }
-
+    let (mut history, request_effort) = sess.capture_compaction_history(&step_context).await;
+    let prefix = CompactionPrefix::capture(&history, sess.services.model_client.auth_owner());
+    let responses_metadata = sess
+        .compaction_responses_metadata(&step_context, compaction_metadata)
+        .await;
+    let mut writer =
+        foreground::LocalSummary::prepare(&sess, &step_context, &world_state, &mut history, budget)
+            .await;
     let mut retry_state = ResponsesStreamRetryState::default();
-    let mut audio_retries = 0;
-    let budget_audio =
-        crate::compact_audio::applies(&turn_context, &turn_context.model_info().input_modalities);
-    // Reuse one client session so turn-scoped state (sticky routing and websocket incremental
-    // request tracking) survives retries within this compact turn.
+    // Reuse the routing and WebSocket state across retries of this request
     let mut client_session = sess.services.model_client.new_session();
-    let compaction_response = loop {
-        // Clone is required because of the loop
-        let mut turn_input = history
-            .clone()
-            .for_prompt_annotated(
-                &turn_context.model_info().input_modalities,
-                sess.services.image_store.as_ref(),
-            )
-            .await;
-        if budget_audio {
-            crate::compact_audio::trim_request(&mut turn_input, &history.file_audio_durations);
-        }
-        let (mut turn_input, mut metadata): (Vec<_>, Vec<_>) = turn_input
-            .into_iter()
-            .map(|entry| (entry.item, entry.metadata))
-            .unzip();
-        sess.services
-            .executed_tool_calls
-            .attach_to_compaction_prompt(&mut turn_input);
-        let turn_input_len = turn_input.len();
-        let base_instructions = if turn_input
-            .iter()
-            .any(|item| BaseInstructionsFragment::text_from_item(item).is_some())
+    let ((summary_text, selection), response_id) = loop {
+        let result = drain_to_completed(
+            &mut request,
+            &sess,
+            &step_context,
+            &mut client_session,
+            &responses_metadata,
+            &writer.prompt,
+            request_effort.as_ref(),
+        )
+        .await;
+        if !request.output_started()
+            && let Err(error) = &result
+            && writer.retry_audio(error.details(), turn_context.history_sequence_at_start)
         {
-            BaseInstructions {
-                text: String::new(),
-                provenance: None,
-            }
-        } else {
-            fallback_instructions.clone()
-        };
-        let prompt = Prompt {
-            input: turn_input,
-            base_instructions,
-            prompt_cache_ttl: turn_context.prompt_cache_ttl,
-            cyber_access_program: turn_context.cyber_access_program,
-            ..Default::default()
-        };
-        let responses_metadata = sess
-            .compaction_responses_metadata(&step_context, compaction_metadata)
-            .await;
-        let mut prompt = Arc::new(prompt);
-        let attempt_result = loop {
-            let result = drain_to_completed(
-                &mut request,
-                &sess,
-                &step_context,
-                &mut client_session,
-                &responses_metadata,
-                &prompt,
-                compaction_metadata.phase(),
-            )
-            .await;
-            if budget_audio
-                && let Err(error) = &result
-                && crate::compact_audio::retry_compaction(
-                    error.details(),
-                    &mut audio_retries,
-                    turn_context.history_sequence_at_start,
-                    &mut Arc::make_mut(&mut prompt).input,
-                    &mut metadata,
-                )
-            {
-                client_session.discard_websocket_continuation("audio_retry");
-                continue;
-            }
-            break result;
-        };
-
-        match attempt_result {
+            client_session.discard_websocket_continuation("audio_retry");
+            continue;
+        }
+        match result {
             Ok(response) => {
-                break response;
+                let summary = writer.request.finish(
+                    response.output,
+                    &response.response_id,
+                    &sess,
+                    &turn_context,
+                )?;
+                break (summary, response.response_id);
             }
             Err(e) if matches!(e.details(), CodexErrorDetails::ContextWindowExceeded) => {
-                if turn_input_len > 1 {
-                    // Trim from the beginning to preserve cache (prefix-based) and keep recent messages intact.
-                    error!(
-                        "Context window exceeded while compacting; removing oldest history item. Error: {e}"
-                    );
-                    history.remove_first_item();
-                    retry_state = ResponsesStreamRetryState::default();
-                    continue;
+                if request.output_started() || !writer.omit_optional_context() {
+                    return Err(e);
                 }
-                return Err(e);
+                client_session.discard_websocket_continuation("compaction_reuse_overflow");
             }
             Err(e) => {
                 handle_response_stream_error(
@@ -410,92 +340,67 @@ async fn run_compact_task_inner_impl(
         }
     };
 
-    let history_snapshot = sess.clone_history().await;
-    let summary_suffix = if matches!(compaction_metadata.phase(), CompactionPhase::PostTurn) {
-        get_last_assistant_message_from_turn(compaction_response.output.iter())
-            .filter(|summary| !summary.trim().is_empty())
-            .ok_or_else(|| {
-                CodexErr::Stream(
-                    "Post-turn compaction completed without an assistant summary".to_string(),
-                )
-            })?
-    } else {
-        get_last_assistant_message_from_turn(history_snapshot.raw_items()).unwrap_or_default()
-    };
-    let summary_text = format!("{SUMMARY_PREFIX}\n{summary_suffix}");
-
-    let mut new_history = build_compacted_history(&history_snapshot, &summary_text);
-    if let Some(summary_item) = new_history.last_mut() {
-        // This replacement history skips `record_conversation_items`; only the appended summary
-        // belongs to this compaction turn.
-        summary_item.set_turn_id_if_missing(&turn_context.sub_id);
-    }
-    // Use the final compactor input, so an overflow retry cannot restore discarded input.
-    let pending_sequence =
-        crate::compact_pending_input::pending_mail_sequence(history.annotated_items());
-    if let Some(first) = pending_sequence {
-        let summary = new_history
-            .pop()
-            .ok_or_else(|| CodexErr::Fatal("local compaction summary is missing".to_string()))?;
-        // A client may also have explicitly retained this mail. Use the final
-        // compactor input for pending mail so each delivery appears once.
-        new_history.retain(|item| !is_retained_pending_mail(item, first));
-        new_history.extend(
-            history
-                .annotated_items()
-                .iter()
-                .filter(|envelope| is_retained_pending_mail(envelope, first))
-                .cloned(),
-        );
-        new_history.sort_by_key(|envelope| {
-            envelope
-                .metadata
-                .as_ref()
-                .and_then(|metadata| metadata.history_sequence)
-        });
-        new_history = crate::compact_remote_v2::truncate_retained_messages_for_remote_compaction(
-            &ActiveInputContext::from_history(&history_snapshot),
-            new_history,
-            COMPACT_USER_MESSAGE_MAX_TOKENS,
-            &history.file_audio_durations,
-        );
-        new_history =
-            crate::compact_pending_input::insert_summary(new_history, summary, pending_sequence);
-    }
+    let mut summary = ContextualUserFragment::into(CompactionSummary::new(&summary_text));
+    summary.set_turn_id_if_missing(&turn_context.sub_id);
+    let custom = !writer.request.uses_structured_history();
+    let new_history = foreground::replacement(&sess, &history, summary, custom, budget);
     let rendered = world_state.render_full_with_host_roster().await;
-    let (window_number, window_ids) = sess.advance_auto_compact_window().await;
     let (updates, world_state_baseline) = sess
-        .assemble_initial_context(&replacement_step_context, rendered)
+        .assemble_initial_context(
+            &replacement_step_context,
+            rendered,
+            /*next_window*/ None,
+        )
         .await;
-    let (prefix, context) = split_prefix_updates(updates);
-    let new_history =
-        assemble_compaction_history(new_history, prefix, merge_world_state_updates(context));
-    if defer_start {
-        sess.emit_turn_item_started(&turn_context, &compaction_item)
-            .await;
+    let (prefix_context, context) = split_prefix_updates(updates);
+    let model_info = turn_context.model_info();
+    let replacement_plan = selection
+        .prepare_local(
+            &sess,
+            &replacement_step_context,
+            &new_history,
+            &history.file_audio_durations,
+        )
+        .await;
+    let installed = sess
+        .replace_compacted_history(
+            new_history,
+            replacement_step_context.to_turn_context_item(),
+            world_state_baseline,
+            /*rejected_audio_file_ids*/ Default::default(),
+            CompactedHistoryInstallation::Prefix(PrefixCompactionInstallation {
+                prefix,
+                message: if custom { summary_text } else { String::new() },
+                retained_images: None,
+                replacement_plan,
+                clipped_output: None,
+                prefix_context,
+                initial_context: merge_world_state_updates(context)
+                    .into_iter()
+                    .map(ResponseItemEnvelope::new)
+                    .collect(),
+                prepared: false,
+                window_prefix_ids: world_state.window_prefix_ids().collect(),
+                reset_world_state_sections: world_state
+                    .full_context_excluded_section_ids()
+                    .collect(),
+                model_info,
+                compaction_response_id: response_id,
+                reviewer_compaction_hash: None,
+                turn_context: &turn_context,
+                started_item: defer_start.then_some(&compaction_item),
+            }),
+        )
+        .await?;
+    if !installed {
+        return Err(CodexErr::TurnAborted);
     }
-    sess.replace_compacted_history(
-        new_history,
-        replacement_step_context.to_turn_context_item(),
-        world_state_baseline,
-        /*rejected_audio_file_ids*/ Default::default(),
-        CompactedHistoryMetadata {
-            input_goal_ids,
-            message: summary_text,
-            window_number,
-            window_ids,
-            compaction_response_id: Some(compaction_response.response_id),
-            compaction_model_hash: turn_context.model_info().comp_hash.clone(),
-            reviewer_compaction_hash: None,
-        },
-    )
-    .await;
-    sess.recompute_token_usage(&replacement_step_context.turn)
+    sess.recompute_compacted_usage(&replacement_step_context)
         .await;
 
     sess.emit_turn_item_completed(&turn_context, compaction_item)
         .await;
-    Ok(summary_suffix)
+    Ok(())
 }
 
 pub(crate) struct CompactionAnalyticsAttempt {
@@ -661,7 +566,7 @@ fn compacted_user_message<'a>(
         return None;
     };
     let message = user.message();
-    if is_summary_message(&message) {
+    if CompactionSummary::is_item(item) {
         return None;
     }
     Some(CompactedUserMessage {
@@ -672,7 +577,13 @@ fn compacted_user_message<'a>(
 }
 
 pub(crate) fn is_summary_message(message: &str) -> bool {
-    message.starts_with(format!("{SUMMARY_PREFIX}\n").as_str())
+    [SUMMARY_PREFIX, codex_prompts::LEGACY_SUMMARY_PREFIX]
+        .iter()
+        .any(|prefix| {
+            message
+                .strip_prefix(prefix)
+                .is_some_and(|text| text.starts_with('\n'))
+        })
 }
 
 pub(crate) fn is_real_user_or_agent_message(item: &ResponseItem) -> bool {
@@ -684,9 +595,10 @@ pub(crate) fn is_real_user_or_agent_message(item: &ResponseItem) -> bool {
         );
     }
     matches!(item, ResponseItem::Message { role, .. } if role == "user")
+        && !CompactionSummary::is_item(item)
         && matches!(
             crate::event_mapping::parse_turn_item(item),
-            Some(TurnItem::UserMessage(user)) if !is_summary_message(&user.message())
+            Some(TurnItem::UserMessage(_))
         )
 }
 
@@ -713,13 +625,13 @@ pub(crate) fn insert_initial_context_before_last_real_user_or_summary(
             last_real_user_index = Some(i);
             break;
         }
-        // Compaction summaries are encoded as user messages, so track both:
-        // the last real user message (preferred insertion point) and the last
-        // user-message-like item (fallback summary insertion point).
-        if matches!(
-            crate::event_mapping::parse_turn_item(&item.item),
-            Some(TurnItem::UserMessage(_))
-        ) {
+        // Older summaries have a user role and may lack a content kind
+        if CompactionSummary::is_item(&item.item)
+            || matches!(
+                crate::event_mapping::parse_turn_item(&item.item),
+                Some(TurnItem::UserMessage(_))
+            )
+        {
             last_user_or_summary_index.get_or_insert(i);
         }
     }
@@ -771,12 +683,37 @@ fn build_compacted_history_with_limit(
     max_tokens: usize,
     audio_durations: &FileAudioDurations,
 ) -> Vec<ResponseItemEnvelope> {
+    // Checkpoints without replacement items predate the sampling boundary. Use
+    // the original retention policy to reconstruct them.
+    let mut selected = retained_local_messages(items, max_tokens, audio_durations, None);
+    active.retain(items, &mut selected);
+    let mut history: Vec<_> = selected.into_values().collect();
+
+    let summary_text = if summary_text.is_empty() {
+        "(no summary available)".to_string()
+    } else {
+        summary_text.to_string()
+    };
+
+    history.push(CompactionSummary::envelope(ContextualUserFragment::into(
+        CompactionSummary::new(summary_text),
+    )));
+
+    history
+}
+
+fn retained_local_messages(
+    items: &[ResponseItemEnvelope],
+    max_tokens: usize,
+    audio_durations: &FileAudioDurations,
+    pending: Option<&PendingInput>,
+) -> BTreeMap<usize, ResponseItemEnvelope> {
     // An injected user message can qualify under both budgets. Its position
     // identifies the occurrence even if another message has the same client ID.
     let mut selected = retained_client_items(
         items,
         audio_durations,
-        ResponseItemEnvelope::is_always_retained,
+        |envelope| envelope.is_always_retained() && !CompactionSummary::is_item(&envelope.item),
         /*window_features*/ None,
     );
     if max_tokens > 0 {
@@ -796,7 +733,9 @@ fn build_compacted_history_with_limit(
                 continue;
             };
             // A user already selected by retained_client_items is explicitly pinned.
-            if selected.contains_key(&position) {
+            if selected.contains_key(&position)
+                || pending.is_some_and(|input| input.contains(position))
+            {
                 continue;
             }
             let mut harness_metadata = message.harness_metadata.cloned();
@@ -877,25 +816,12 @@ fn build_compacted_history_with_limit(
             remaining = remaining.saturating_sub(tokens);
         }
     }
-    active.retain(items, &mut selected);
-    let mut history: Vec<_> = selected.into_values().collect();
-
-    let summary_text = if summary_text.is_empty() {
-        "(no summary available)".to_string()
-    } else {
-        summary_text.to_string()
-    };
-
-    history.push(ResponseItemEnvelope::new(ContextualUserFragment::into(
-        CompactionSummary::new(summary_text),
-    )));
-
-    history
+    selected
 }
 
 struct CompactionResponse {
     response_id: String,
-    output: Vec<ResponseItem>,
+    output: SummaryOutput,
 }
 
 async fn drain_to_completed(
@@ -905,7 +831,7 @@ async fn drain_to_completed(
     client_session: &mut ModelClientSession,
     responses_metadata: &CodexResponsesMetadata,
     prompt: &Arc<Prompt>,
-    phase: CompactionPhase,
+    request_effort: Option<&codex_protocol::openai_models::ReasoningEffort>,
 ) -> CodexResult<CompactionResponse> {
     let turn_context = step_context.turn.as_ref();
     let settings = step_context.compaction_settings();
@@ -922,12 +848,7 @@ async fn drain_to_completed(
                 turn_context.model_info(),
                 &turn_context.session_telemetry,
                 SamplingOptions {
-                    reasoning_effort: sess
-                        .reasoning_effort_for_request(
-                            &turn_context.initial_settings,
-                            RequestEffortUsage::Compaction,
-                        )
-                        .await,
+                    reasoning_effort: request_effort.cloned(),
                     selected_reasoning_effort: settings.effective_reasoning_effort(),
                     reasoning_summary: turn_context.reasoning_summary(),
                     service_tier: turn_context.config.service_tier.clone(),
@@ -963,22 +884,6 @@ async fn drain_to_completed(
                 usage_metadata,
                 ..
             }) => {
-                if !matches!(phase, CompactionPhase::PostTurn) {
-                    for item in std::mem::take(&mut output) {
-                        sess.record_annotated_conversation_items(
-                            turn_context,
-                            turn_context.model_info(),
-                            vec![ResponseItemEnvelope {
-                                item,
-                                metadata: Some(CodexHarnessMetadata {
-                                    compaction_output: true,
-                                    ..Default::default()
-                                }),
-                            }],
-                        )
-                        .await;
-                    }
-                }
                 sess.record_observed_response_completed(
                     turn_context,
                     /*sampling_settings*/ None,
@@ -999,7 +904,7 @@ async fn drain_to_completed(
                 .await?;
                 return Ok(CompactionResponse {
                     response_id,
-                    output,
+                    output: SummaryOutput::new(output),
                 });
             }
             Ok(_) => continue,

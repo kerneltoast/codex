@@ -49,7 +49,6 @@ async fn local_compaction_retries_preserve_instructions_and_tool_metadata(
     )
     .await;
 
-    // Retries trim the original prefix and early user messages.
     let mut items = vec![
         ContextualUserFragment::into(BaseInstructionsFragment("Window A".to_string())),
         user_message("First turn"),
@@ -161,7 +160,8 @@ async fn local_compaction_retries_preserve_instructions_and_tool_metadata(
         let _ = session.refresh_runtime_config(current_config, config).await;
     }
 
-    let failed = responses::sse_failed("failed", "context_length_exceeded", "Context too long");
+    // Interrupt the stream before output without changing the compaction input
+    let failed = responses::sse(vec![responses::ev_response_created("failed")]);
     let mock = responses::mount_sse_sequence(
         &server,
         vec![

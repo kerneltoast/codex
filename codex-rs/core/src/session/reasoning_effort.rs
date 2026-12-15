@@ -10,6 +10,8 @@
 use super::session::Session;
 use super::step_context::StepContext;
 use super::step_settings::ResolvedStepSettings;
+use super::turn_context::TurnContext;
+use crate::context_manager::ContextManager;
 use crate::state::ReasoningEffortPin;
 use codex_history::CodexHarnessMetadata;
 use codex_history::ResponseItemEnvelope;
@@ -37,13 +39,39 @@ impl Session {
 
     /// Establishes the selected effort in surviving history, independent of replayed settings.
     pub(crate) async fn record_reasoning_effort_override(&self, step_context: &StepContext) {
-        let settings = &step_context.settings;
+        self.record_effort_override(
+            &step_context.turn,
+            &step_context.settings,
+            RequestEffortUsage::Sampling,
+        )
+        .await;
+    }
+
+    /// A compaction may be the first request after a settings edit. Its prompt must carry the
+    /// effective effort before the history cutoff is captured, even with an older request pin.
+    pub(crate) async fn record_compaction_reasoning_effort_override(
+        &self,
+        turn_context: &TurnContext,
+        settings: &ResolvedStepSettings,
+    ) {
+        self.record_effort_override(turn_context, settings, RequestEffortUsage::Compaction)
+            .await;
+    }
+
+    async fn record_effort_override(
+        &self,
+        turn_context: &TurnContext,
+        settings: &ResolvedStepSettings,
+        usage: RequestEffortUsage,
+    ) {
         let Some(effort) = self.effort_for_configuration_update(settings) else {
             return;
         };
         let should_skip = {
             let mut state = self.state.lock().await;
-            if matches!(state.reasoning_effort_pin, ReasoningEffortPin::Compacted) {
+            if usage == RequestEffortUsage::Sampling
+                && matches!(state.reasoning_effort_pin, ReasoningEffortPin::Compacted)
+            {
                 // Only successful compaction allows the request baseline to establish
                 // the selection without another update.
                 state
@@ -71,23 +99,26 @@ impl Session {
                         _ => None,
                     }
                 });
+            let pinned = state.reasoning_effort_pin.get(&settings.model_info.slug);
             // Recovery adds no user message. Reuse a matching trusted tail update even
             // before this runtime establishes its pin, rather than append adjacent updates.
             latest_override.is_some_and(|(index, established)| index == 0 && established == &effort)
-                || state
-                    .reasoning_effort_pin
-                    .get(&settings.model_info.slug)
-                    .is_some_and(|pinned| {
-                        latest_override.map_or(&pinned, |(_, established)| established) == &effort
+                || pinned.as_ref().is_some_and(|pinned| {
+                        latest_override.map_or(pinned, |(_, established)| established) == &effort
                     })
+                // With no inherited baseline or override, compaction sends the selection
+                // directly. Do not establish a live pin before successful installation.
+                || (usage == RequestEffortUsage::Compaction
+                    && pinned.is_none()
+                    && latest_override.is_none())
         };
         if should_skip {
             return;
         }
 
         self.record_annotated_conversation_items(
-            step_context.turn.as_ref(),
-            &step_context.settings.model_info,
+            turn_context,
+            &settings.model_info,
             vec![ResponseItemEnvelope {
                 item: ResponseItem::ConfigurationUpdate {
                     reasoning: ConfigurationReasoning { effort },
@@ -107,50 +138,73 @@ impl Session {
         settings: &ResolvedStepSettings,
         usage: RequestEffortUsage,
     ) -> Option<ReasoningEffort> {
+        if usage == RequestEffortUsage::Compaction {
+            let state = self.state.lock().await;
+            return self.compaction_reasoning_effort(settings, &state.reasoning_effort_pin);
+        }
         let selected_effort = settings.reasoning_effort().cloned();
         if !self
             .services
             .model_client
             .reasoning_effort_override_enabled(&settings.model_info)
         {
-            if usage == RequestEffortUsage::Sampling {
-                self.state.lock().await.reasoning_effort_pin = ReasoningEffortPin::Unset;
-            }
+            self.state.lock().await.reasoning_effort_pin = ReasoningEffortPin::Unset;
             return selected_effort;
         }
         let effort = self.effort_for_configuration_update(settings);
         let mut state = self.state.lock().await;
-        if let Some(pinned) = state.reasoning_effort_pin.get(&settings.model_info.slug) {
-            let model = &settings.model_info;
-            let disallowed = model.origin == ModelOrigin::Provider
-                && !model.supported_reasoning_levels.is_empty()
-                && !model
-                    .supported_reasoning_levels
-                    .iter()
-                    .any(|preset| model.resolve_reasoning_effort(preset.effort.clone()) == pinned);
-            if disallowed {
-                // Check the step's captured metadata, so a refresh cannot change a running
-                // step. Failed compaction must not mutate the live request baseline.
-                if usage == RequestEffortUsage::Sampling {
-                    state.reasoning_effort_pin = ReasoningEffortPin::Unset;
-                }
-            } else if usage == RequestEffortUsage::Compaction {
-                return Some(pinned);
-            }
+        if let Some(pinned) = state.reasoning_effort_pin.get(&settings.model_info.slug)
+            && !request_effort_pin_allowed(settings, &pinned)
+        {
+            // Check the step's captured metadata, so a refresh cannot change a running step
+            state.reasoning_effort_pin = ReasoningEffortPin::Unset;
         }
         let Some(effort) = effort else {
-            if usage == RequestEffortUsage::Sampling {
-                state.reasoning_effort_pin = ReasoningEffortPin::Unset;
-            }
+            state.reasoning_effort_pin = ReasoningEffortPin::Unset;
             return selected_effort;
         };
-        Some(match usage {
-            RequestEffortUsage::Sampling => state
+        Some(
+            state
                 .reasoning_effort_pin
                 .pin(&settings.model_info.slug, effort),
-            // Failed compaction and fallback-model lookups must not mutate the live pin.
-            RequestEffortUsage::Compaction => effort,
-        })
+        )
+    }
+
+    /// Resolve a private summary's literal effort while its caller owns the history cutoff.
+    /// Capturing this under the same state lock avoids a later model request replacing the
+    /// session pin before a deferred summary or transport retry is sent.
+    /// Compaction never establishes or changes the live request baseline.
+    pub(crate) fn compaction_reasoning_effort(
+        &self,
+        settings: &ResolvedStepSettings,
+        pin: &ReasoningEffortPin,
+    ) -> Option<ReasoningEffort> {
+        if !self
+            .services
+            .model_client
+            .reasoning_effort_override_enabled(&settings.model_info)
+        {
+            return settings.reasoning_effort().cloned();
+        }
+        pin.get(&settings.model_info.slug)
+            .filter(|pinned| request_effort_pin_allowed(settings, pinned))
+            .or_else(|| self.effort_for_configuration_update(settings))
+            .or_else(|| settings.reasoning_effort().cloned())
+    }
+
+    /// Capture the literal request pin and the prompt history at one summary boundary
+    pub(crate) async fn capture_compaction_history(
+        &self,
+        step: &StepContext,
+    ) -> (ContextManager, Option<ReasoningEffort>) {
+        let settings = step.compaction_settings();
+        self.record_compaction_reasoning_effort_override(&step.turn, &settings)
+            .await;
+        let state = self.state.lock().await;
+        (
+            state.history.clone(),
+            self.compaction_reasoning_effort(&settings, &state.reasoning_effort_pin),
+        )
     }
 
     fn effort_for_configuration_update(
@@ -174,6 +228,16 @@ impl Session {
         }
         Some(effort)
     }
+}
+
+fn request_effort_pin_allowed(settings: &ResolvedStepSettings, pinned: &ReasoningEffort) -> bool {
+    let model = &settings.model_info;
+    model.origin != ModelOrigin::Provider
+        || model.supported_reasoning_levels.is_empty()
+        || model
+            .supported_reasoning_levels
+            .iter()
+            .any(|preset| model.resolve_reasoning_effort(preset.effort.clone()) == *pinned)
 }
 
 #[cfg(test)]

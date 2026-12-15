@@ -7,6 +7,7 @@ use crate::session::TurnInput;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
 use crate::state::TaskKind;
+use codex_analytics::CompactionTrigger;
 use codex_features::Feature;
 use codex_model_provider::RemoteCompactionSupport;
 use tokio_util::sync::CancellationToken;
@@ -49,12 +50,13 @@ impl SessionTask for CompactTask {
                 .await?,
         );
         if ctx.config.features.enabled(Feature::TokenBudget) {
-            // Preparing the context may wait; this reset never sends a model request.
+            // Preparing the context may wait; this reset never sends a model request
             session.check_rollout_budget()?;
-            crate::compact_token_budget::run_manual_compact_task(
-                session,
-                step_context,
+            crate::compact_token_budget::run_compact_task(
+                &session,
+                &step_context,
                 world_state,
+                CompactionTrigger::Manual,
             )
             .await?;
             return Ok(None);

@@ -339,7 +339,10 @@ fn delivered_assistant_context_invalidates_reviews_without_changing_authorizatio
     assert!(!history.record_retained_context(&event));
     assert_eq!(revisions(&history), (delivered_revision, authorization));
     let mut resumed = ContextManager::default();
-    resumed.restore_retained_context(Some(history.retained_context()));
+    resumed.restore_retained_context(
+        Some(history.retained_context()),
+        /*original_history*/ None,
+    );
     assert_ne!(revisions(&resumed).0, delivered_revision);
 
     let answer = RetainedContextEvent::VerifiedAnswer {
@@ -2397,7 +2400,7 @@ fn oversized_direct_delivery_retains_its_incomplete_marker_across_replay() {
         })
         .collect();
     replayed.replace_annotated(replay_items);
-    replayed.restore_retained_context(/*checkpoint*/ None);
+    replayed.restore_retained_context(/*checkpoint*/ None, /*original_history*/ None);
     for history in [live, replayed] {
         let metadata = history.annotated_items()[1].metadata.as_ref().unwrap();
         assert_eq!(

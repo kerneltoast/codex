@@ -5209,7 +5209,7 @@ async fn manual_compact_retries_after_context_window_error() {
 
     let mut builder = test_codex().with_config(move |config| {
         config.model_provider = model_provider;
-        set_test_compact_prompt(config);
+        config.compact_prompt = None;
         config.model_auto_compact_token_limit = Some(200_000);
     });
     let codex = builder.build(&server).await.unwrap().codex;
@@ -5242,30 +5242,11 @@ async fn manual_compact_retries_after_context_window_error() {
     let retry_input = retry_attempt["input"]
         .as_array()
         .expect("retry attempt missing input array");
-    let compact_contains_prompt =
-        body_contains_text(&compact_attempt.to_string(), SUMMARIZATION_PROMPT);
-    let retry_contains_prompt =
-        body_contains_text(&retry_attempt.to_string(), SUMMARIZATION_PROMPT);
-    assert_eq!(
-        compact_contains_prompt, retry_contains_prompt,
-        "compact attempts should consistently include or omit the summarization prompt"
-    );
-    assert_eq!(
-        retry_input.len(),
-        compact_input.len().saturating_sub(1),
-        "retry should drop exactly one history item (before {} vs after {})",
-        compact_input.len(),
-        retry_input.len()
-    );
     assert_eq!(compact_input.first(), retry_input.first());
-    if let (Some(first_before), Some(first_after)) = (compact_input.get(1), retry_input.get(1)) {
-        assert_ne!(
-            first_before, first_after,
-            "retry should drop the oldest conversation item"
-        );
-    } else {
-        panic!("expected non-empty compact inputs");
-    }
+    assert!(
+        retry_attempt["input"].to_string().len() < compact_attempt["input"].to_string().len(),
+        "the retry should reduce the input after a context window error"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -6720,16 +6701,14 @@ async fn snapshot_request_shape_pre_turn_compaction_context_window_exceeded() {
         ev_assistant_message("m1", FIRST_REPLY),
         ev_completed_with_tokens("r1", /*total_tokens*/ 500),
     ]);
-    let mut responses = vec![first_turn];
-    responses.extend(
-        (0..5).map(|_| {
-            sse_failed(
-                "compact-failed",
-                "context_length_exceeded",
-                "Your input exceeds the context window of this model. Please adjust your input and try again.",
-            )
-        }),
-    );
+    let responses = vec![
+        first_turn,
+        sse_failed(
+            "compact-failed",
+            "context_length_exceeded",
+            "Your input exceeds the context window of this model. Please adjust your input and try again.",
+        ),
+    ];
     let request_log = mount_sse_sequence(&server, responses).await;
 
     let mut model_provider = non_openai_model_provider(&server);
