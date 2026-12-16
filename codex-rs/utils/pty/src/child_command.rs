@@ -353,6 +353,13 @@ impl Command {
             ChildDropPolicy::KillAndReap => None,
             ChildDropPolicy::ReapOnly => Some(crate::child::reaper::sender()?),
         };
+        #[cfg(target_os = "linux")]
+        let mut child = if self.parent_pid.is_some() {
+            crate::linux_parent::spawn(self.inner)?
+        } else {
+            self.inner.spawn()?
+        };
+        #[cfg(not(target_os = "linux"))]
         let mut child = self.inner.spawn()?;
         Ok(Child {
             stdin: child.stdin.take(),

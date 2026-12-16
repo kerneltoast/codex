@@ -38,7 +38,7 @@ winapi = { version = "0.3.9", features = [
 ] }
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
-nix = { version = "0.28", features = ["fs", "user"] }
+nix = { version = "0.28", features = ["fs", "signal", "user"] }
 
 [lib]
 doctest = false
