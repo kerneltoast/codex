@@ -281,9 +281,38 @@ pub(super) async fn handle(
         request.into(),
         mode,
         submission_id,
-        /*realtime_admission*/ None,
+        Admission::Other,
     )
     .await
+}
+
+/// Resolved input alone can't distinguish a client prompt from an agent
+/// message or a failed attachment that was converted to text.
+pub(super) enum Admission<'a> {
+    ClientText,
+    Realtime(RealtimeAdmission<'a>),
+    Other,
+}
+
+impl Admission<'_> {
+    pub(super) fn submitted(client_text: bool) -> Self {
+        if client_text {
+            Self::ClientText
+        } else {
+            Self::Other
+        }
+    }
+
+    fn metadata(self, request: &mut TurnInputRequest) -> UserInputMetadata {
+        let realtime = match self {
+            Self::Realtime(origin) => Some(origin),
+            Self::ClientText | Self::Other => None,
+        };
+        UserInputMetadata {
+            client_text: matches!(self, Self::ClientText),
+            ..user_input_metadata(request, realtime)
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -304,7 +333,7 @@ pub(super) async fn admit(
     request: WithTurnExtensionData<TurnInputRequest>,
     mode: TurnInputMode,
     submission_id: String,
-    realtime_admission: Option<RealtimeAdmission<'_>>,
+    admission: Admission<'_>,
 ) -> CodexResult<TurnInputSubmission> {
     session.conversation.check_history_recovery()?;
     if request.request.start.service_tier.is_some()
@@ -335,14 +364,7 @@ pub(super) async fn admit(
     }
     let result = match mode {
         TurnInputMode::StartOrSteer => {
-            start_or_steer(
-                session,
-                dispatch_span,
-                request,
-                submission_id,
-                realtime_admission,
-            )
-            .await
+            start_or_steer(session, dispatch_span, request, submission_id, admission).await
         }
         TurnInputMode::StartIfIdle => {
             let kind = match &request.request.input {
@@ -360,7 +382,7 @@ pub(super) async fn admit(
                 submission_id,
                 kind,
                 /*expected_previous_turn_id*/ None,
-                realtime_admission,
+                admission,
             )
             .await
         }
@@ -390,7 +412,7 @@ pub(super) async fn admit(
                 submission_id,
                 TurnStartKind::Recovery,
                 Some(expected_previous_turn_id),
-                realtime_admission,
+                admission,
             )
             .await
         }
@@ -401,7 +423,7 @@ pub(super) async fn admit(
                 request,
                 expected_turn_id,
                 submission_id,
-                realtime_admission,
+                admission,
             )
             .await
         }
@@ -445,7 +467,7 @@ pub(super) async fn handle_recovery(
         submission_id,
         TurnStartKind::Recovery,
         /*expected_previous_turn_id*/ None,
-        /*realtime_admission*/ None,
+        Admission::Other,
     )
     .await;
     if let Ok(TurnInputSubmission::Started { turn_id, .. }) = &result {
@@ -492,7 +514,7 @@ async fn start_or_steer(
     dispatch_span: &tracing::Span,
     request: WithTurnExtensionData<TurnInputRequest>,
     submission_id: String,
-    realtime_admission: Option<RealtimeAdmission<'_>>,
+    admission: Admission<'_>,
 ) -> CodexResult<TurnInputSubmission> {
     if matches!(
         request.request.input,
@@ -504,7 +526,7 @@ async fn start_or_steer(
         mut request,
         turn_extension_init,
     } = request;
-    let input_metadata = user_input_metadata(&mut request, realtime_admission);
+    let input_metadata = admission.metadata(&mut request);
     let TurnInputRequest {
         mut input,
         thread_settings,
@@ -631,7 +653,7 @@ async fn start_if_idle(
     submission_id: String,
     kind: TurnStartKind,
     expected_previous_turn_id: Option<String>,
-    realtime_admission: Option<RealtimeAdmission<'_>>,
+    admission: Admission<'_>,
 ) -> CodexResult<TurnInputSubmission> {
     let WithTurnExtensionData {
         mut request,
@@ -645,7 +667,7 @@ async fn start_if_idle(
     if goal_admission.is_some() {
         turn_extension_init = None;
     }
-    let input_metadata = user_input_metadata(&mut request, realtime_admission);
+    let input_metadata = admission.metadata(&mut request);
     let TurnInputRequest {
         mut input,
         thread_settings,
@@ -831,13 +853,13 @@ async fn steer(
     request: WithTurnExtensionData<TurnInputRequest>,
     expected_turn_id: String,
     submission_id: String,
-    realtime_admission: Option<RealtimeAdmission<'_>>,
+    admission: Admission<'_>,
 ) -> CodexResult<TurnInputSubmission> {
     let WithTurnExtensionData {
         mut request,
         turn_extension_init,
     } = request;
-    let input_metadata = user_input_metadata(&mut request, realtime_admission);
+    let input_metadata = admission.metadata(&mut request);
     let TurnInputRequest {
         mut input,
         thread_settings,

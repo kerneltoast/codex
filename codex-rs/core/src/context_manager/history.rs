@@ -574,6 +574,13 @@ impl ContextManager {
         self.pending_user_reply = Some(order);
     }
 
+    /// A task answer can change the meaning of any earlier prompt. Only its
+    /// position, not its contents, is needed to exclude those prompts.
+    pub(crate) fn latest_reply_order(&self) -> Option<u64> {
+        self.pending_user_reply
+            .max(self.retained_context.latest_reply_order())
+    }
+
     pub(crate) fn record_retained_context(&mut self, event: &RetainedContextEvent) -> bool {
         self.record_retained_context_for_persistence(&mut event.clone())
     }
@@ -880,6 +887,13 @@ impl ContextManager {
     ) {
         for envelope in items {
             self.sampling.record(envelope);
+            if matches!(
+                envelope.item,
+                ResponseItem::FunctionCall { .. } | ResponseItem::CustomToolCall { .. }
+            ) {
+                envelope.metadata.get_or_insert_default().user_history =
+                    Some(codex_history::UserHistoryMarker::TrackedCall);
+            }
             if self
                 .retained_context
                 .elastic_assistant_record_bytes()

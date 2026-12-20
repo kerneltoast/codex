@@ -256,7 +256,7 @@ impl Session {
             request.into(),
             mode,
             submission_id.clone(),
-            Some(turn_input::RealtimeAdmission {
+            turn_input::Admission::Realtime(turn_input::RealtimeAdmission {
                 handoff_id: Some(prepared.id),
                 media_call_id,
             }),
@@ -305,7 +305,7 @@ impl Session {
             request.into(),
             TurnInputMode::StartOrSteer,
             submission_id.clone(),
-            Some(turn_input::RealtimeAdmission {
+            turn_input::Admission::Realtime(turn_input::RealtimeAdmission {
                 handoff_id: None,
                 media_call_id,
             }),

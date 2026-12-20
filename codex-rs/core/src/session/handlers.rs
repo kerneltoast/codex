@@ -819,6 +819,7 @@ pub(super) async fn submission_loop(
                 SubmissionOp::Answer(reply) => {reply.dispatch(&sess).await;return false;}
                 SubmissionOp::TurnInput {
                     request,
+                    client_text,
                     mode,
                     reply,
                 } => {
@@ -833,7 +834,7 @@ pub(super) async fn submission_loop(
                         request,
                         mode,
                         sub.id.clone(),
-                        /*realtime_admission*/ None,
+                        turn_input::Admission::submitted(client_text),
                     )
                     .await;
                     let _ = reply.send(result);

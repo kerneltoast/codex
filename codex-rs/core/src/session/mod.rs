@@ -1442,17 +1442,28 @@ impl SessionIo {
         request: impl Into<WithTurnExtensionData<TurnInputRequest<ResolvedUserInput>>>,
         mode: TurnInputMode,
     ) -> CodexResult<TurnInputSubmission> {
+        self.submit_turn_input_with_source(request.into(), mode, /*client_text*/ false)
+            .await
+    }
+
+    pub(crate) async fn submit_turn_input_with_source(
+        &self,
+        request: WithTurnExtensionData<TurnInputRequest<ResolvedUserInput>>,
+        mode: TurnInputMode,
+        client_text: bool,
+    ) -> CodexResult<TurnInputSubmission> {
         let id = new_submission_id();
         let (reply_tx, reply_rx) = oneshot::channel();
         let WithTurnExtensionData {
             mut request,
             turn_extension_init,
-        } = request.into();
+        } = request;
         let trace = request.trace.take();
         self.submit_with_id(Box::new(Submission {
             id,
             op: SubmissionOp::TurnInput {
                 request: Box::new(request),
+                client_text,
                 mode,
                 reply: reply_tx,
             },
@@ -5720,6 +5731,7 @@ impl Session {
                         .cloned(),
                 );
             }
+            compact::user_history::preserve_exclusions(&state.history, &mut items);
             state.history.checkpoint_sampling(&mut items);
             let replacement_history = items.clone();
             state
@@ -6963,6 +6975,15 @@ impl Session {
             item: response_item,
             metadata: metadata.acceptance_order.map(|order| CodexHarnessMetadata {
                 user_input_order: Some(order),
+                user_history: (metadata.client_text
+                    && metadata.origin.is_user()
+                    && !turn_context.session_source.is_non_root_agent()
+                    && !turn_context.root_capabilities_restricted
+                    && matches!(
+                        metadata.native_realtime_origin,
+                        codex_extension_api::NativeRealtimeOrigin::Typed
+                    ))
+                .then_some(codex_history::UserHistoryMarker::Prompt),
                 ..Default::default()
             }),
         };

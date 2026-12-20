@@ -19,6 +19,7 @@ pub(crate) enum SubmissionOp {
     StopWorker(oneshot::Sender<std::sync::Arc<super::worker_stop::WorkerSlots>>),
     TurnInput {
         request: Box<TurnInputRequest<ResolvedUserInput>>,
+        client_text: bool,
         mode: TurnInputMode,
         reply: oneshot::Sender<CodexResult<TurnInputSubmission>>,
     },

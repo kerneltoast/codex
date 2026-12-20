@@ -24,6 +24,9 @@ use tokio_util::task::AbortOnDropHandle;
 /// Host capture metadata belonging to one input, including steers within another turn.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserInputMetadata {
+    /// Only the client admission path can vouch for the text before attachment resolution
+    #[serde(skip)]
+    pub client_text: bool,
     /// Never restore a trusted live attachment from a persisted queue or caller metadata.
     #[serde(skip)]
     pub native_realtime_origin: codex_extension_api::NativeRealtimeOrigin,

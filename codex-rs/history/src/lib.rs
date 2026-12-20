@@ -79,6 +79,19 @@ pub struct GuardianMcpHandoff {
     pub recipient: Option<codex_protocol::AgentPath>,
 }
 
+/// Neither a message's role nor its content proves that the text came
+/// through the input queue. Only the harness can mark a source for reuse.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum UserHistoryMarker {
+    /// Complete text input from the client
+    Prompt,
+    /// Historical wording selected at a checkpoint
+    Quotation,
+    /// The writer records replies separately, even for nested calls
+    TrackedCall,
+}
+
 /// Metadata owned by the Codex harness and persisted with a response item.
 ///
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq, JsonSchema)]
@@ -217,6 +230,9 @@ pub struct CodexHarnessMetadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_input_order: Option<u64>,
 
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_history: Option<UserHistoryMarker>,
+
     /// Output generated for compaction is not an original user-visible assistant message.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub compaction_output: bool,
@@ -279,6 +295,7 @@ impl CodexHarnessMetadata {
 
     /// Shortened messages no longer prove complete instruction or review delivery.
     pub fn mark_retained_sources_incomplete(&mut self) {
+        self.user_history = None;
         self.guardian_review_ids.clear();
         self.guardian_source_order_guidance = false;
         self.guardian_retained_omissions = None;

@@ -939,12 +939,15 @@ impl CodexThread {
             request,
             turn_extension_init,
         } = request.into();
+        // Attachment errors can turn into text during resolution
+        let client_text = crate::compact::user_history::is_client_text(&request);
         self.submit_resolved_turn_input_with_mode(
             WithTurnExtensionData {
                 request: resolve_client_turn_input(request).await?,
                 turn_extension_init,
             },
             mode,
+            client_text,
         )
         .await
     }
@@ -953,14 +956,19 @@ impl CodexThread {
         &self,
         request: TurnInputRequest<ResolvedUserInput>,
     ) -> CodexResult<TurnInputSubmission> {
-        self.submit_resolved_turn_input_with_mode(request.into(), TurnInputMode::StartOrSteer)
-            .await
+        self.submit_resolved_turn_input_with_mode(
+            request.into(),
+            TurnInputMode::StartOrSteer,
+            /*client_text*/ false,
+        )
+        .await
     }
 
     async fn submit_resolved_turn_input_with_mode(
         &self,
         request: WithTurnExtensionData<TurnInputRequest<ResolvedUserInput>>,
         mode: TurnInputMode,
+        client_text: bool,
     ) -> CodexResult<TurnInputSubmission> {
         if !matches!(mode, TurnInputMode::Steer { .. }) {
             self.ensure_execution_capacity_for_turn_start(
@@ -968,7 +976,9 @@ impl CodexThread {
             )
             .await?;
         }
-        self.io.submit_turn_input(request, mode).await
+        self.io
+            .submit_turn_input_with_source(request, mode, client_text)
+            .await
     }
 
     /// Persist whether this thread is eligible for future memory generation.
