@@ -33,6 +33,24 @@ const MAX_FAMILY_RECORDS: usize = 8;
 const MAX_RECORD_BYTES: usize = 16_384;
 const MAX_FAMILY_BYTES: usize = 65_536;
 
+/// An answer can supersede earlier prompts even when review doesn't keep it.
+/// Only the position is needed to keep those prompts out of a later checkpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct UserReplyBoundary {
+    pub turn_id: String,
+    pub order: u64,
+}
+
+impl UserReplyBoundary {
+    fn for_answer(answer: &VerifiedAnswer, order: u64) -> Self {
+        let turn_id = &answer.turn_id;
+        Self {
+            turn_id: turn_id[..turn_id.floor_char_boundary(1_024)].to_owned(),
+            order,
+        }
+    }
+}
+
 /// Original assistant question and host-verified user reply, never an inferred permission.
 #[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct VerifiedQuestionAnswer {
@@ -177,6 +195,7 @@ impl AcceptedFileAudio {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RetainedContextEvent {
+    UserReplyBoundary(UserReplyBoundary),
     AcceptedFileAudio {
         evidence: Arc<AcceptedFileAudio>,
     },
@@ -236,6 +255,10 @@ impl MessageRetention {
 pub struct RetainedContext {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     accepted_file_audio: Option<Arc<AcceptedFileAudio>>,
+    #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
+    reply_boundaries: VecDeque<UserReplyBoundary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    evicted_reply_order: Option<u64>,
     verified_answers: VecDeque<Ordered<VerifiedAnswer>>,
     /// Lost evidence cannot be treated as a complete authorization history.
     #[serde(rename = "incomplete")]
@@ -264,24 +287,24 @@ fn missing_message_history() -> bool {
     true
 }
 
-fn bound_family<T: Serialize>(items: &mut VecDeque<Ordered<T>>, incomplete: &mut bool) {
-    bound_family_with_limit(items, incomplete, MAX_FAMILY_RECORDS, MAX_FAMILY_BYTES);
-}
-
 fn bound_family_with_limit<T: Serialize>(
     items: &mut VecDeque<Ordered<T>>,
     incomplete: &mut bool,
     max_records: usize,
     max_bytes: usize,
-) {
+) -> Option<u64> {
     // Queued instructions can be recorded after later-accepted answers. Evict by
     // acceptance order, not by the order in which persistence happened to finish.
     items.make_contiguous().sort_by_key(Ordered::key);
     let count_evicted = items.len().saturating_sub(max_records);
     *incomplete |= count_evicted != 0;
-    items.drain(..count_evicted);
+    let latest_removed = items
+        .drain(..count_evicted)
+        .next_back()
+        .filter(|entry| !entry.inherited)
+        .map(|entry| entry.order);
     if serde_json::to_vec(items).is_ok_and(|bytes| bytes.len() <= max_bytes) {
-        return;
+        return latest_removed;
     }
     // Count the newest fitting suffix once. Each element uses a separator or
     // closing bracket in addition to its JSON bytes, after the opening bracket.
@@ -299,7 +322,12 @@ fn bound_family_with_limit<T: Serialize>(
     }
     let evicted = items.len() - keep;
     *incomplete |= evicted != 0;
-    items.drain(..evicted);
+    items
+        .drain(..evicted)
+        .next_back()
+        .filter(|entry| !entry.inherited)
+        .map(|entry| entry.order)
+        .or(latest_removed)
 }
 
 impl RetainedUserMessage {
@@ -325,6 +353,11 @@ impl RetainedContextEvent {
     /// Bounds a persisted event before it enters the rollout or the live snapshot.
     fn bound(&mut self, assistant_record_bytes: usize) {
         match self {
+            Self::UserReplyBoundary(reply) => {
+                reply
+                    .turn_id
+                    .truncate(reply.turn_id.floor_char_boundary(1_024));
+            }
             Self::VerifiedAnswer { answer, .. } => {
                 if serde_json::to_vec(answer).map_or(true, |bytes| bytes.len() > MAX_RECORD_BYTES) {
                     answer.questions.clear();
@@ -495,6 +528,51 @@ impl RetainedContext {
         let order = acceptance_order.unwrap_or(self.next_order);
         self.next_order = self.next_order.max(order.saturating_add(1));
         order
+    }
+
+    fn bound_answers(&mut self) {
+        // A rollback can drop every retained answer but leave one that the
+        // count or byte limit already evicted. Keep its position, not its text.
+        let removed = bound_family_with_limit(
+            &mut self.verified_answers,
+            &mut self.verified_answers_incomplete,
+            MAX_FAMILY_RECORDS,
+            MAX_FAMILY_BYTES,
+        );
+        self.evicted_reply_order = self.evicted_reply_order.max(removed);
+    }
+
+    fn record_reply_boundary(&mut self, reply: &UserReplyBoundary) -> bool {
+        if self.reply_boundaries.contains(reply) {
+            return false;
+        }
+        self.record_order(Some(reply.order));
+        self.reply_boundaries.push_back(reply.clone());
+        self.bound_reply_orders();
+        true
+    }
+
+    fn bound_reply_orders(&mut self) {
+        self.reply_boundaries
+            .make_contiguous()
+            .sort_by_key(|reply| reply.order);
+        while self.reply_boundaries.len() > MAX_FAMILY_RECORDS {
+            // A rollback past the retained suffix can't tell whether an
+            // earlier answer still applies. Don't revive a prompt it may limit.
+            if let Some(reply) = self.reply_boundaries.pop_front() {
+                self.evicted_reply_order = self.evicted_reply_order.max(Some(reply.order));
+            }
+        }
+    }
+
+    pub fn latest_reply_order(&self) -> Option<u64> {
+        self.verified_answers
+            .iter()
+            .filter(|answer| !answer.inherited)
+            .map(|answer| answer.order)
+            .chain(self.reply_boundaries.back().map(|reply| reply.order))
+            .chain(self.evicted_reply_order)
+            .max()
     }
 
     pub fn verified_answers(&self) -> impl DoubleEndedIterator<Item = &VerifiedAnswer> {
@@ -701,6 +779,7 @@ impl RetainedContext {
     ) -> bool {
         event.bound(self.assistant_record_bytes());
         match event {
+            RetainedContextEvent::UserReplyBoundary(reply) => self.record_reply_boundary(reply),
             RetainedContextEvent::AcceptedFileAudio { evidence } => {
                 if !evidence.fits_record_budget()
                     || self.accepted_file_audio.as_ref() == Some(evidence)
@@ -718,12 +797,35 @@ impl RetainedContext {
                     existing.value.turn_id == answer.turn_id
                         && existing.value.call_id == answer.call_id
                 }) {
-                    if self.verified_answers[index].value == *answer {
-                        return false;
+                    let previous = &self.verified_answers[index];
+                    // A tool can ask twice under the same call ID, with a
+                    // steer in between. Deduplicate the review evidence,
+                    // not the point at which each reply took effect.
+                    if previous.value == *answer {
+                        let Some(order) = *acceptance_order else {
+                            return false;
+                        };
+                        if order == previous.order {
+                            return false;
+                        }
+                        let boundary = UserReplyBoundary::for_answer(answer, order);
+                        let recorded = self.record_reply_boundary(&boundary);
+                        *event = RetainedContextEvent::UserReplyBoundary(boundary);
+                        return recorded;
+                    }
+                    // Rolling back the newer answer can leave the old one
+                    // in effect, even though we no longer retain its text.
+                    if !previous.inherited && Some(previous.order) != *acceptance_order {
+                        self.record_reply_boundary(&UserReplyBoundary::for_answer(
+                            &previous.value,
+                            previous.order,
+                        ));
                     }
                     self.verified_answers.remove(index);
                 }
                 let order = self.record_order(*acceptance_order);
+                // Some tools verify on return, after acceptance has been recorded
+                self.reply_boundaries.retain(|reply| reply.order != order);
                 self.verified_answers.push_back(Ordered {
                     source_conflict: false,
                     revision: None,
@@ -731,10 +833,7 @@ impl RetainedContext {
                     order,
                     value: answer.clone(),
                 });
-                bound_family(
-                    &mut self.verified_answers,
-                    &mut self.verified_answers_incomplete,
-                );
+                self.bound_answers();
                 true
             }
             RetainedContextEvent::DeliveredAssistantMessage {
@@ -785,6 +884,15 @@ impl RetainedContext {
         let assistant_record_bytes = self.assistant_record_bytes();
         self.accepted_file_audio
             .take_if(|evidence| !evidence.fits_record_budget());
+        self.bound_reply_orders();
+        if let Some(order) = self.latest_reply_order() {
+            self.record_order(Some(order));
+        }
+        for entry in &mut self.reply_boundaries {
+            entry
+                .turn_id
+                .truncate(entry.turn_id.floor_char_boundary(1_024));
+        }
         for entry in &mut self.verified_answers {
             let mut event = RetainedContextEvent::VerifiedAnswer {
                 answer: entry.value.clone(),
@@ -833,10 +941,7 @@ impl RetainedContext {
         {
             self.next_order = self.next_order.max(order.saturating_add(1));
         }
-        bound_family(
-            &mut self.verified_answers,
-            &mut self.verified_answers_incomplete,
-        );
+        self.bound_answers();
         self.bound_user_family();
         self.bound_assistant_family();
     }
@@ -869,6 +974,8 @@ impl RetainedContext {
         }) {
             self.sender_deliveries
                 .retain(|entry| entry.key() < boundary);
+            self.reply_boundaries
+                .retain(|entry| RetainedContextOrder::Local(entry.order) < boundary);
             self.verified_answers.retain(|entry| entry.key() < boundary);
             self.user_messages.retain(|entry| entry.key() < boundary);
             self.assistant_messages
@@ -880,6 +987,9 @@ impl RetainedContext {
                 .user_messages
                 .iter()
                 .any(|message| turn_ids.contains(&message.value.turn_id.as_str()));
+        self.reply_boundaries.retain(|reply| {
+            source != RetainedInputSource::Inherited && !turn_ids.contains(&reply.turn_id.as_str())
+        });
         self.verified_answers.retain(|answer| {
             source != RetainedInputSource::Inherited
                 && !turn_ids.contains(&answer.value.turn_id.as_str())

@@ -383,7 +383,8 @@ fn review_original(
         } => {
             anyhow::bail!("evidence history was replaced");
         }
-        RolloutItem::RetainedContext(RetainedContextEvent::AcceptedFileAudio { .. })
+        RolloutItem::RetainedContext(RetainedContextEvent::UserReplyBoundary(_))
+        | RolloutItem::RetainedContext(RetainedContextEvent::AcceptedFileAudio { .. })
         | RolloutItem::DynamicToolsUpdated { .. }
         | RolloutItem::InterAgentCommunication(_)
         | RolloutItem::InterAgentCommunicationMetadata { .. }

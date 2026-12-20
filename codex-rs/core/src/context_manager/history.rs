@@ -141,6 +141,8 @@ pub(crate) struct ContextManager {
     review_budgeting: ContextBudgeting,
     /// Host facts independent of the model window; snapshots share immutable state.
     retained_context: Arc<RetainedContext>,
+    /// The answer can precede its tool result and race with a private summary
+    pending_user_reply: Option<u64>,
     /// Audio recovery changes the projection without starting a new window.
     /// Keep rejections across those changes, not across history replacement.
     quotes_since: Option<u64>,
@@ -486,6 +488,7 @@ impl ContextManager {
             review_history: None,
             review_budgeting: ContextBudgeting::Fixed,
             retained_context: Arc::new(RetainedContext::new(retention)),
+            pending_user_reply: None,
             quotes_since: Some(0),
             rejected_audio_file_ids: Arc::default(),
             file_audio_durations: Arc::default(),
@@ -567,6 +570,10 @@ impl ContextManager {
         Arc::make_mut(&mut self.retained_context).reserve_order()
     }
 
+    pub(crate) fn note_user_reply(&mut self, order: u64) {
+        self.pending_user_reply = Some(order);
+    }
+
     pub(crate) fn record_retained_context(&mut self, event: &RetainedContextEvent) -> bool {
         self.record_retained_context_for_persistence(&mut event.clone())
     }
@@ -579,8 +586,17 @@ impl ContextManager {
             return false;
         }
         match event {
+            RetainedContextEvent::UserReplyBoundary(reply) => {
+                self.pending_user_reply
+                    .take_if(|order| *order == reply.order);
+                return true;
+            }
             RetainedContextEvent::AcceptedFileAudio { .. } => {}
-            RetainedContextEvent::VerifiedAnswer { .. } => {
+            RetainedContextEvent::VerifiedAnswer {
+                acceptance_order, ..
+            } => {
+                self.pending_user_reply
+                    .take_if(|order| Some(*order) == *acceptance_order);
                 self.user_message_revision =
                     self.user_message_revision.saturating_add(/*rhs*/ 1);
             }
@@ -1205,6 +1221,7 @@ impl ContextManager {
     }
 
     pub(crate) fn replace_annotated(&mut self, mut items: Vec<ResponseItemEnvelope>) {
+        self.pending_user_reply = None;
         self.sampling = super::sampling::SamplingProgress::restore(&mut items);
         self.restored_through_sequence = self
             .restored_through_sequence

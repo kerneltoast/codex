@@ -26,7 +26,6 @@ use codex_protocol::request_user_input::RequestUserInputResponse;
 use codex_thread_store::PersistContext;
 use codex_utils_output_truncation::TruncationPolicy;
 use futures::FutureExt;
-use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::Semaphore;
 use tokio::sync::oneshot;
 use tokio::sync::watch;
@@ -38,9 +37,29 @@ use super::Session;
 use super::TurnContext;
 use super::thread_settings;
 
+pub(super) enum QuestionPurpose {
+    Task { verify: bool },
+    Auxiliary,
+}
+
 pub(crate) struct PendingUserInput {
     pub(super) tx_response: oneshot::Sender<AcceptedUserInputResponse>,
     pub(super) verify_on_accept: Option<RequestUserInputEvent>,
+    pub(super) track_task_reply: bool,
+    pub(super) turn_id: String,
+}
+
+impl PendingUserInput {
+    pub(super) fn has_task_reply(&self, response: &RequestUserInputResponse) -> bool {
+        // The tool passes even an answer with an unknown question ID to the
+        // model. The answer can supersede an earlier instruction without
+        // identifying which question the user answered.
+        self.track_task_reply
+            && response
+                .answers
+                .values()
+                .any(|value| value.answers.iter().any(|answer| !answer.trim().is_empty()))
+    }
 }
 
 pub(super) struct AcceptedUserInputResponse {
@@ -192,6 +211,10 @@ impl Session {
     }
 
     pub(crate) async fn reserve_user_input_order(&self) -> u64 {
+        self.reserve_input_order(/*task_reply*/ false).await
+    }
+
+    pub(super) async fn reserve_input_order(&self, task_reply: bool) -> u64 {
         let _boundary = self
             .code_mode_message_tasks
             .communication_boundary
@@ -201,6 +224,9 @@ impl Session {
         let (order, pending) = {
             let mut state = self.state.lock().await;
             let order = state.history.reserve_input_order();
+            if task_reply {
+                state.history.note_user_reply(order);
+            }
             (order, self.pending_code_mode_message_recordings())
         };
         // Older readers assign assistant records to physical instruction boundaries.
@@ -223,7 +249,7 @@ impl Session {
     }
 
     pub(crate) async fn record_retained_context(&self, event: RetainedContextEvent) {
-        if let Some(recording) = self.start_retained_context(event).await {
+        if let Some(recording) = self.start_retained_context(event, /*reply*/ None).await {
             let _ = recording.await;
         }
     }
@@ -231,24 +257,45 @@ impl Session {
     pub(super) async fn start_retained_context(
         &self,
         mut event: RetainedContextEvent,
+        reply: Option<TaskTrackerToken>,
     ) -> Option<JoinHandle<()>> {
-        // Share the checkpoint persistence lock so a fact cannot land on the wrong side
-        // of the checkpoint/suffix boundary. Ephemeral threads use the same live state.
-        let guard = thread_settings::acquire_owned_persistence_lock(self).await;
+        // The submission loop accepts answers and handles Stop. A reply
+        // boundary only excludes older prompts, so publish it immediately
+        // and queue the append behind any checkpoint already in flight.
+        // If the checkpoint includes the boundary, replay deduplicates it
+        // by turn and order. Keep review evidence under the lock throughout.
+        let boundary = matches!(event, RetainedContextEvent::UserReplyBoundary(_));
+        let permit = thread_settings::acquire_owned_persistence_lock(self);
+        let guard = if boundary {
+            permit.left_future()
+        } else {
+            std::future::ready(permit.await).right_future()
+        };
         let write = {
             let mut state = self.state.lock().await;
-            let (recorded, write) = self.record_review_evidence(&mut state.history, |history| {
-                history.record_retained_context_for_persistence(&mut event)
-            });
-            if !recorded {
+            if !state
+                .history
+                .record_retained_context_for_persistence(&mut event)
+            {
                 return None;
             }
-            write
+            // A repeated answer can move the reply boundary without
+            // changing the review revision. Don't block Stop on its append.
+            if boundary || self.preserve_review_writes {
+                self.track_code_mode_message()
+            } else {
+                None
+            }
         };
         let item = RolloutItem::RetainedContext(event);
         if let Some(write) = write {
-            return self.start_review_write(vec![item], write, Some(guard));
+            return self.start_review_write(
+                vec![item],
+                write,
+                guard.map(move |permit| (permit, reply)),
+            );
         }
+        let _guard = guard.await;
         self.persist_rollout_items(&[item]).await;
         None
     }
@@ -275,21 +322,21 @@ impl Session {
 
     /// Call before yielding after admission. Start in caller order, then let the
     /// session finish the append even if the caller drops its join handle.
-    pub(super) fn start_review_write(
+    pub(super) fn start_review_write<G: Send + 'static>(
         &self,
         items: Vec<RolloutItem>,
         token: TaskTrackerToken,
-        settings: Option<OwnedSemaphorePermit>,
+        guard: impl Future<Output = G> + Send + 'static,
     ) -> Option<JoinHandle<()>> {
         let live_thread = self.live_thread().cloned();
         let runtime = self.services.local_agent_runtime.clone();
         let thread_id = self.thread_id;
         let mut append = Box::pin(async move {
             let _token = token;
-            let _settings = settings;
+            let _guard = guard.await;
             Self::append_rollout_items(live_thread.as_ref(), &runtime, thread_id, &items).await;
         });
-        // Reserve the writer's queue position even if this poll exhausted its Tokio budget.
+        // Queue for the permit or writer even if this poll exhausted its Tokio budget
         tokio::task::unconstrained(append.as_mut())
             .now_or_never()
             .is_none()

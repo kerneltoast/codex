@@ -632,6 +632,7 @@ pub use retained_context::RetainedSource;
 pub use retained_context::RetainedSourceId;
 pub use retained_context::RetainedSourceRole;
 pub use retained_context::RetainedUserMessage;
+pub use retained_context::UserReplyBoundary;
 pub use retained_context::VerifiedAnswer;
 pub use retained_context::VerifiedQuestionAnswer;
 mod rollout_payload;

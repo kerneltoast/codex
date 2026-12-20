@@ -27,6 +27,7 @@ use std::sync::Weak;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use tokio_util::sync::DropGuard;
+use tokio_util::task::TaskTracker;
 use uuid::Uuid;
 
 pub(super) struct PendingRequestPermissions {
@@ -42,6 +43,8 @@ pub(super) struct PendingRequestPermissions {
 pub(crate) struct Prompts {
     pub(super) permissions: Arc<Pending<PendingRequestPermissions>>,
     pub(super) questions: Arc<Pending<PendingUserInput>>,
+    // A cancelled tool no longer waits for its accepted answer to reach history
+    pub(crate) reply_writes: Option<TaskTracker>,
 }
 
 impl Prompts {
@@ -50,6 +53,14 @@ impl Prompts {
         self.permissions
             .take(id)
             .filter(|request| !request.cancellation.is_cancelled())
+    }
+
+    // A background cell can outlive the task. Withdraw its questions under
+    // the turn lock so the host can't submit another answer after we start
+    // flushing the last reply.
+    pub(crate) fn withdraw_task_questions(&self) -> Vec<PendingUserInput> {
+        self.questions
+            .withdraw_where(|pending| pending.track_task_reply)
     }
 
     pub(crate) fn clear(&self) {

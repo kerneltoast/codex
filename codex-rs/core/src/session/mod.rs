@@ -334,6 +334,7 @@ pub(crate) use self::input_queue::TurnInputQueue;
 pub(crate) use self::input_queue::UserInputMetadata;
 use self::retained_context::AcceptedUserInputResponse;
 use self::retained_context::PendingUserInput;
+use self::retained_context::QuestionPurpose;
 use self::review::spawn_review_thread;
 use self::session::AppServerClientMetadata;
 use self::session::Session;
@@ -4103,7 +4104,7 @@ impl Session {
         call_id: String,
         args: RequestUserInputArgs,
     ) -> Option<RequestUserInputResponse> {
-        self.prompt_user(turn_context, call_id, args, /*verify*/ false)
+        self.ask_user(turn_context, call_id, args, QuestionPurpose::Auxiliary)
             .await
     }
 
@@ -4113,6 +4114,22 @@ impl Session {
         call_id: String,
         args: RequestUserInputArgs,
         verify: bool,
+    ) -> Option<RequestUserInputResponse> {
+        self.ask_user(
+            turn_context,
+            call_id,
+            args,
+            QuestionPurpose::Task { verify },
+        )
+        .await
+    }
+
+    async fn ask_user(
+        &self,
+        turn_context: &TurnContext,
+        call_id: String,
+        args: RequestUserInputArgs,
+        purpose: QuestionPurpose,
     ) -> Option<RequestUserInputResponse> {
         let user_wait_owner = self.user_wait_timing_owner(turn_context, Some(&call_id));
         let elicitation = self.services.elicitations.register();
@@ -4125,18 +4142,25 @@ impl Session {
             auto_resolution_ms: args.auto_resolution_ms,
         };
         // Roots that preserve review evidence verify the answer before the tool resumes.
-        let mut verify_on_return = verify.then(|| prompt.clone());
+        let mut verify_on_return =
+            matches!(purpose, QuestionPurpose::Task { verify: true }).then(|| prompt.clone());
+        let track_task_reply = matches!(purpose, QuestionPurpose::Task { .. })
+            && !turn_context.session_source.is_non_root_agent()
+            && !turn_context.root_capabilities_restricted;
         let verify_on_accept = verify_on_return.take_if(|_| self.preserve_review_writes);
         let registration = self
             .active_turn
             .lock()
             .await
-            .as_ref()?
+            .as_ref()
+            .filter(|turn| !track_task_reply || turn.finishing.is_none())?
             .prompts
             .questions
             .register(|tx_response| PendingUserInput {
                 tx_response,
                 verify_on_accept,
+                track_task_reply,
+                turn_id: prompt.turn_id.clone(),
             });
 
         turn_context
@@ -4151,7 +4175,8 @@ impl Session {
         drop(elicitation);
         if let Some(recording) = accepted.recording.take() {
             let _ = recording.await;
-        } else if let Some(event) = accepted.verified_answer(verify_on_return) {
+        }
+        if let Some(event) = accepted.verified_answer(verify_on_return) {
             self.record_retained_context(event).await;
         }
         Some(accepted.response)
@@ -4162,15 +4187,21 @@ impl Session {
         reason = "reserve answer order before releasing admission"
     )]
     pub(crate) async fn answer_question(&self, id: Uuid, response: RequestUserInputResponse) {
-        let (pending, acceptance_order) = {
-            let active = self.active_turn.lock().await;
-            let Some(pending) = active
-                .as_ref()
-                .and_then(|turn| turn.prompts.questions.take(id))
-            else {
+        let (pending, acceptance_order, reply) = {
+            let mut active = self.active_turn.lock().await;
+            let Some(turn) = active.as_mut() else {
                 return;
             };
-            (pending, self.reserve_user_input_order().await)
+            let Some(pending) = turn.prompts.questions.take(id) else {
+                return;
+            };
+            let has_reply = pending.has_task_reply(&response);
+            let order = self.reserve_input_order(has_reply).await;
+            // Closing the turn must see the write even if the tool is
+            // cancelled before we can enqueue it with the rollout writer.
+            let reply =
+                has_reply.then(|| turn.prompts.reply_writes.get_or_insert_default().token());
+            (pending, order, reply)
         };
         let mut accepted = AcceptedUserInputResponse {
             response,
@@ -4179,7 +4210,19 @@ impl Session {
         };
         // Publish the answer before waking the cancellable tool waiter.
         if let Some(event) = accepted.verified_answer(pending.verify_on_accept) {
-            accepted.recording = self.start_retained_context(event).await;
+            accepted.recording = self.start_retained_context(event, reply).await;
+        } else if let Some(reply_write) = reply {
+            // The tool can be cancelled before its output ever reaches history
+            let reply = codex_history::UserReplyBoundary {
+                turn_id: pending.turn_id,
+                order: acceptance_order,
+            };
+            accepted.recording = self
+                .start_retained_context(
+                    codex_history::RetainedContextEvent::UserReplyBoundary(reply),
+                    Some(reply_write),
+                )
+                .await;
         }
         let _ = pending.tx_response.send(accepted);
     }
@@ -4706,9 +4749,11 @@ impl Session {
                 .chain(items.into_iter().map(RolloutItem::ResponseItem))
                 .collect::<Vec<_>>();
             if let Some(write) = review_write {
-                if let Some(recording) =
-                    self.start_review_write(rollout_items, write, early_guard.take())
-                {
+                if let Some(recording) = self.start_review_write(
+                    rollout_items,
+                    write,
+                    std::future::ready(early_guard.take()),
+                ) {
                     let _ = recording.await;
                 }
             } else {
@@ -6637,7 +6682,7 @@ impl Session {
             );
             // Let the parent finish the write without delaying the review verdict.
             if let Some(write) = session.track_code_mode_message() {
-                session.start_review_write(vec![item], write, /*settings*/ None);
+                session.start_review_write(vec![item], write, std::future::ready(()));
             } else {
                 session.persist_rollout_items(&[item]).await;
             }

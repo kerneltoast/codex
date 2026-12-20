@@ -18,6 +18,7 @@ use tokio::sync::MutexGuard;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
+use tokio_util::task::TaskTracker;
 use tracing::Instrument;
 use tracing::Span;
 use tracing::field;
@@ -891,6 +892,7 @@ impl Session {
             outcome_handoff,
             slot_released,
             sampling_interrupted,
+            reply_writes,
         ) = {
             let mut active = self.active_turn.lock().await;
             let active_turn = active.as_mut()?;
@@ -912,6 +914,7 @@ impl Session {
             let task = active_turn.task.take()?;
             task.handle.detach();
             active_turn.finishing = Some(finishing);
+            drop(active_turn.prompts.withdraw_task_questions());
             let initial_input = turn_context.take_initial_input();
             (
                 Arc::clone(&active_turn.turn_state),
@@ -921,6 +924,7 @@ impl Session {
                 task.outcome_handoff,
                 task.slot_released,
                 sampling_interrupted,
+                active_turn.prompts.reply_writes.take(),
             )
         };
         turn_context
@@ -987,11 +991,13 @@ impl Session {
                 .interrupt_active_cells()
                 .await;
         }
-        if sampling_interrupted || stop_cause.is_some() {
+        let interrupted = sampling_interrupted || stop_cause.is_some();
+        if interrupted {
             self.record_interrupted_turn_history(&turn_context, stop_cause.as_ref())
                 .await;
-            self.flush_rollout_before_terminal_event().await;
         }
+        self.flush_rollout_before_terminal_event(interrupted, reply_writes.as_ref())
+            .await;
         drop(finish_recording);
         // A retry on the first error must start a new turn with the denied turn's input in history.
         for err in task_error.into_iter().chain(record_result.err()) {
@@ -1279,8 +1285,21 @@ impl Session {
         }
     }
 
-    async fn flush_rollout_before_terminal_event(&self) {
-        // Clients may re-read the rollout as soon as they receive the terminal event.
+    async fn flush_rollout_before_terminal_event(
+        &self,
+        interrupted: bool,
+        reply_writes: Option<&TaskTracker>,
+    ) {
+        // Clients can reread the rollout on the terminal event. An accepted
+        // answer can still be waiting for a checkpoint to release the writer,
+        // so a flush alone won't cover it. Wait after signaling cancellation,
+        // not in the submission loop that has to dispatch Stop.
+        if let Some(writes) = reply_writes {
+            writes.close();
+            writes.wait().await;
+        } else if !interrupted {
+            return;
+        }
         if let Err(err) = self.flush_rollout().await {
             warn!("failed to flush rollout before terminal event: {err}");
         }
@@ -1420,7 +1439,13 @@ impl Session {
                 )
                 .await;
             }
-            self.flush_rollout_before_terminal_event().await;
+        }
+        self.flush_rollout_before_terminal_event(
+            reason == TurnAbortReason::Interrupted,
+            active_turn.prompts.reply_writes.as_ref(),
+        )
+        .await;
+        if reason == TurnAbortReason::Interrupted {
             drop(finish_recording);
             run_turn_interrupt_hooks(self, &task.turn_context, turn_state).await;
         }

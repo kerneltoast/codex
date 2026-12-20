@@ -162,8 +162,12 @@ impl RollbackPlanner {
             }
             _ => None,
         };
-        self.pending_user_response = None;
-        self.pending_delivery_boundary = None;
+        // An answer can reach the writer between a user message and its
+        // display event. They still count as one input for rollback.
+        if !matches!(line.item, RolloutItem::RetainedContext(_)) {
+            self.pending_user_response = None;
+            self.pending_delivery_boundary = None;
+        }
 
         match &line.item {
             RolloutItem::DynamicToolsUpdated { .. } | RolloutItem::SessionMeta(_) => {
@@ -322,6 +326,11 @@ impl RollbackPlanner {
                 self.assign_targeted_record(index, Some(record.turn_id.as_str()));
             }
             RolloutItem::WorldState(_) | RolloutItem::RealtimeItem(_) => {}
+            RolloutItem::RetainedContext(
+                codex_rollout::RetainedContextEvent::UserReplyBoundary(reply),
+            ) => {
+                self.assign_ordered_fact(index, &reply.turn_id, reply.order);
+            }
             RolloutItem::RetainedContext(codex_rollout::RetainedContextEvent::VerifiedAnswer {
                 answer,
                 acceptance_order,
@@ -349,46 +358,7 @@ impl RollbackPlanner {
                     ..
                 },
             ) => {
-                // Nested calls have no response item; match them to instructions by acceptance order.
-                let ordered = self
-                    .boundary_stack
-                    .iter()
-                    .rev()
-                    .copied()
-                    .find(|boundary| {
-                        self.boundaries[*boundary]
-                            .input_source
-                            .acceptance_order()
-                            .is_some_and(|order| order <= *acceptance_order)
-                    })
-                    .or_else(|| {
-                        // An unsequenced legacy instruction is safe only when it is the
-                        // sole boundary. A later unsequenced steer has ambiguous order.
-                        (self.boundary_stack.len() == 1)
-                            .then(|| self.boundary_stack[0])
-                            .filter(|boundary| {
-                                self.boundaries[*boundary]
-                                    .input_source
-                                    .acceptance_order()
-                                    .is_none()
-                            })
-                    });
-                // Older communication records have no order, but can still own the turn they started.
-                let communication = self
-                    .turn_initial_boundaries
-                    .get(&message.turn_id)
-                    .copied()
-                    .filter(|boundary| {
-                        let boundary = &self.boundaries[*boundary];
-                        boundary.is_communication
-                            && boundary.input_source.acceptance_order().is_none()
-                    });
-                self.record_boundaries[index] = ordered.max(communication);
-                self.retained_fact_sources.push(RetainedFactSource {
-                    record_index: index,
-                    turn_id: message.turn_id.clone(),
-                    acceptance_order: Some(*acceptance_order),
-                });
+                self.assign_ordered_fact(index, &message.turn_id, *acceptance_order);
             }
             RolloutItem::SecurityRiskScore(_) => self.record_boundaries[index] = None,
         }
@@ -463,6 +433,49 @@ impl RollbackPlanner {
                 .entry(turn_id.clone())
                 .or_insert(boundary);
         }
+    }
+
+    // A checkpoint can delay a reply or a nested delivery until after a
+    // later steer. Rolling back that steer must not drop the earlier record.
+    fn assign_ordered_fact(&mut self, index: usize, turn_id: &str, acceptance_order: u64) {
+        let ordered = self
+            .boundary_stack
+            .iter()
+            .rev()
+            .copied()
+            .find(|boundary| {
+                self.boundaries[*boundary]
+                    .input_source
+                    .acceptance_order()
+                    .is_some_and(|order| order <= acceptance_order)
+            })
+            .or_else(|| {
+                // An unsequenced legacy instruction is safe only when it is the
+                // sole boundary. A later unsequenced steer has ambiguous order.
+                (self.boundary_stack.len() == 1)
+                    .then(|| self.boundary_stack[0])
+                    .filter(|boundary| {
+                        self.boundaries[*boundary]
+                            .input_source
+                            .acceptance_order()
+                            .is_none()
+                    })
+            });
+        // Legacy deliveries can start turns without recording an order
+        let communication = self
+            .turn_initial_boundaries
+            .get(turn_id)
+            .copied()
+            .filter(|boundary| {
+                let boundary = &self.boundaries[*boundary];
+                boundary.is_communication && boundary.input_source.acceptance_order().is_none()
+            });
+        self.record_boundaries[index] = ordered.max(communication);
+        self.retained_fact_sources.push(RetainedFactSource {
+            record_index: index,
+            turn_id: turn_id.to_owned(),
+            acceptance_order: Some(acceptance_order),
+        });
     }
 
     fn assign_targeted_record(&mut self, index: usize, turn_id: Option<&str>) {

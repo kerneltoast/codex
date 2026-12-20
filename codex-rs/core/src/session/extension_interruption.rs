@@ -68,7 +68,7 @@ impl Session {
         turn_id: &str,
         reply: oneshot::Sender<bool>,
     ) {
-        let active_turn = {
+        let (active_turn, withdrawn) = {
             let mut active = self.active_turn.lock().await;
             let Some(turn) = active.as_mut().filter(|turn| {
                 turn.task
@@ -88,6 +88,7 @@ impl Session {
             self.mark_interrupted();
             // Keep the slot occupied so injected mail can wake only after TurnAborted.
             turn.finishing = Some(CancellationToken::new());
+            let withdrawn = turn.prompts.withdraw_task_questions();
             let finishing_turn = ActiveTurn {
                 injected_mail_ids: std::mem::take(&mut turn.injected_mail_ids),
                 prompts: turn.prompts.clone(),
@@ -99,7 +100,7 @@ impl Session {
                 turn_state: Arc::clone(&turn.turn_state),
                 finishing: turn.finishing.clone(),
             };
-            active.replace(finishing_turn)
+            (active.replace(finishing_turn), withdrawn)
         };
         // The caller may be inside the task that cancellation must join.
         let _ = reply.send(active_turn.is_some());
@@ -113,6 +114,8 @@ impl Session {
             )
             .await;
         }
+        // Let the task observe cancellation before releasing its waiters
+        drop(withdrawn);
     }
 
     pub(crate) async fn interrupt_turn_with_warning(

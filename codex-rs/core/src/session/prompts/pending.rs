@@ -67,6 +67,17 @@ impl<T> Pending<T> {
         Some(entry.value)
     }
 
+    pub(in crate::session) fn withdraw_where(&self, matches: impl Fn(&T) -> bool) -> Vec<T> {
+        let withdrawn = self
+            .entries()
+            .extract_if(|_, entry| matches(&entry.value))
+            .map(|(_, entry)| entry)
+            .collect::<Vec<_>>();
+        // Close the host callbacks outside the lock but keep the senders
+        // alive until the caller is ready to release the waiting tools.
+        withdrawn.into_iter().map(|entry| entry.value).collect()
+    }
+
     pub(in crate::session) fn clear(&self) {
         let entries = std::mem::take(&mut *self.entries());
         drop(entries);

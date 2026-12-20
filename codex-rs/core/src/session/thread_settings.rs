@@ -166,11 +166,15 @@ pub(super) async fn acquire_persistence_lock(session: &Session) -> SemaphorePerm
 }
 
 /// Keep checkpoint ordering when a history write outlives its caller.
-pub(super) async fn acquire_owned_persistence_lock(session: &Session) -> OwnedSemaphorePermit {
-    Arc::clone(&session.thread_settings_persistence)
-        .acquire_owned()
-        .await
-        .unwrap_or_else(|_| unreachable!("thread settings persistence semaphore is never closed"))
+pub(super) fn acquire_owned_persistence_lock(
+    session: &Session,
+) -> impl Future<Output = OwnedSemaphorePermit> + use<> {
+    let lock = Arc::clone(&session.thread_settings_persistence);
+    async move {
+        lock.acquire_owned().await.unwrap_or_else(|_| {
+            unreachable!("thread settings persistence semaphore is never closed")
+        })
+    }
 }
 
 /// Applies persistent settings and emits the resulting thread-owned snapshot.

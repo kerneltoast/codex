@@ -78,6 +78,8 @@ pub(super) enum RolloutItemWire<'a> {
     },
     WorldState {
         payload: Cow<'a, WorldStateItem>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        user_reply_boundary: Option<Cow<'a, crate::UserReplyBoundary>>,
     },
     RetainedContext {
         payload: Cow<'a, crate::RetainedContextEvent>,
@@ -335,7 +337,17 @@ impl<'a> From<&'a RolloutItem> for RolloutItemWire<'a> {
             },
             RolloutItem::WorldState(payload) => Self::WorldState {
                 payload: Cow::Borrowed(payload),
+                user_reply_boundary: None,
             },
+            RolloutItem::RetainedContext(RetainedContextEvent::UserReplyBoundary(reply)) => {
+                // Older readers reject unknown retained events, and the legacy
+                // importer rejects unknown response items. An empty patch has
+                // no effect on their model context or authorization history.
+                Self::WorldState {
+                    payload: Cow::Owned(WorldStateItem::patch(Default::default())),
+                    user_reply_boundary: Some(Cow::Borrowed(reply)),
+                }
+            }
             RolloutItem::RetainedContext(RetainedContextEvent::DeliveredAssistantMessage {
                 message,
                 acceptance_order,
@@ -486,7 +498,21 @@ impl From<RolloutItemWire<'_>> for RolloutItem {
             RolloutItemWire::TokenUsageRecord { payload } => {
                 Self::TokenUsageRecord(payload.into_owned())
             }
-            RolloutItemWire::WorldState { payload } => Self::WorldState(payload.into_owned()),
+            RolloutItemWire::WorldState {
+                payload,
+                user_reply_boundary,
+            } => {
+                if !payload.full
+                    && payload.state.is_empty()
+                    && let Some(reply) = user_reply_boundary
+                {
+                    Self::RetainedContext(RetainedContextEvent::UserReplyBoundary(
+                        reply.into_owned(),
+                    ))
+                } else {
+                    Self::WorldState(payload.into_owned())
+                }
+            }
             RolloutItemWire::RetainedContext { payload } => {
                 Self::RetainedContext(payload.into_owned())
             }
